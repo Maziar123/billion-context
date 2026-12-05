@@ -241,6 +241,8 @@ export function prune(
           options.headSummaryAnchors === true,
         ),
         isCompressTool,
+        // The pre-fold view: a covered result still proves the call completed.
+        messages,
       ),
     ),
     messages,
@@ -616,16 +618,42 @@ function stripOrphanedToolResults(messages: CoreMessage[]): CoreMessage[] {
  * call whose answering result was folded away used to survive because a
  * different same-id result was still visible (possibly earlier); that shipped
  * an unanswered tool_call and bricked the session. Walking backward and
- * remembering which ids a result has answered keeps precedence-only semantics;
- * compress calls stay exempt (their result is managed by
- * hideConsumedCompressCalls, not this guard) — matched through the host's
- * isCompressTool predicate so MCP-form compress calls are treated like their
- * bare-name twins (#3222).
+ * remembering which ids a result has answered keeps precedence-only semantics.
+ *
+ * A compress call is exempt only while it is genuinely PENDING. A completed
+ * call whose result was covered by a fold is stripped like any other orphan:
+ * leaving it behind ships an unpaired call whose exchange the view no longer
+ * holds. Completion is judged on SOURCE message ids (`sourceMessages` is the
+ * pre-fold view), never on the toolCallId alone — a host may reuse a call id
+ * for a later pending call, and that later call is still pending even though
+ * its id answered an earlier one (#3046 family). The host's isCompressTool
+ * predicate keeps MCP-form compress calls at parity with their bare-name
+ * twins (#3222).
  */
 function stripOrphanedToolCalls(
   messages: CoreMessage[],
   isCompressTool: (toolName: string) => boolean,
+  sourceMessages: CoreMessage[],
 ): CoreMessage[] {
+  // Settled = a compress call whose result exists in the source AFTER it.
+  // Tracking message ids (not only tool-call ids) keeps a reused id's later
+  // pending call exempt.
+  const sourceResultIds = new Set<string>();
+  const settledCompressIds = new Set<string>();
+  for (let i = sourceMessages.length - 1; i >= 0; i--) {
+    const m = sourceMessages[i]!;
+    if (m.contentType === "tool-result" && m.toolCallId) {
+      sourceResultIds.add(m.toolCallId);
+    } else if (
+      m.contentType === "tool-call" &&
+      m.toolCallId &&
+      typeof m.toolName === "string" &&
+      isCompressTool(m.toolName) &&
+      sourceResultIds.has(m.toolCallId)
+    ) {
+      settledCompressIds.add(m.id);
+    }
+  }
   const answeredCallIds = new Set<string>();
   const drop = new Set<number>();
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -633,7 +661,12 @@ function stripOrphanedToolCalls(
     if (m.contentType === "tool-result") {
       if (m.toolCallId) answeredCallIds.add(m.toolCallId);
     } else if (m.contentType === "tool-call" && m.toolCallId) {
-      if (typeof m.toolName === "string" && isCompressTool(m.toolName)) continue;
+      if (
+        typeof m.toolName === "string" &&
+        isCompressTool(m.toolName) &&
+        !settledCompressIds.has(m.id)
+      )
+        continue;
       if (!answeredCallIds.has(m.toolCallId)) drop.add(i);
     }
   }
