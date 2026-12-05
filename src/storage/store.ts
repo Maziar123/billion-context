@@ -442,9 +442,10 @@ export interface IngestSessionInput {
     /** Serialized orphan map (Record<blockId, {one, full}>) — blockContents
      *  entries whose block is absent from state.blocks (#4216/#4242: the reap
      *  shape is REPRESENTABLE; rides the same transaction so the session row,
-     *  blocks and tail keep advancing). MERGE semantics on write: existing
-     *  journal entries survive, because LazyBlockContents means a live
-     *  session's in-memory map may not carry entries trimmed earlier. */
+     *  blocks and tail keep advancing). REPLACE semantics on write (#5589-C):
+     *  finishPlan iterates the full live map (LazyBlockContents re-materializes
+     *  on iteration), so this set is authoritative — an empty set resets the
+     *  journal after an authoritative clear (native-compaction rebase). */
     orphansJson?: string | null;
     /** #6785 step 8: the unbounded CompressionState fields as one row each
      *  (field → JSON value) — the kstate slim split. The kstateJson column
@@ -1265,40 +1266,36 @@ export class UnifiedStore {
         return hash;
     }
 
-    /** refcount-aware release; the CAS body itself never leaves. */
     /** #6785 step 7: the orphan journal moved OFF the sessions row — one
-     *  row per block in orphan_blocks (immutable content; a refreshed view
-     *  for the same id is an UPDATE). Keeps the #4242 merge semantics exactly:
-     *  incoming entries win on key collision, entries the live session no
-     *  longer carries (trimmed by LazyBlockContents) survive — the table is
-     *  only ever INSERT/UPDATE, never DELETE within a session. The legacy
-     *  orphans_json column migrates onto the table on first ingest and is
-     *  then cleared, so the column stops growing and stops being re-written
-     *  on every save. Returns null: the column is deprecated. */
+     *  row per block in orphan_blocks. #5589-C: the plan's orphan set is
+     *  AUTHORITATIVE — finishPlan iterates the full live map (LazyBlockContents
+     *  re-materializes on iteration), so the table REPLACES instead of
+     *  accumulating. Merge semantics latched pre-clear ghosts forever: after
+     *  a native-compaction rebase (resetSessionCompression clears
+     *  blockContents) the live side can never carry the old ids again, yet
+     *  every sampled verify flagged them ([diverged: blockContents]) until
+     *  escalation froze the envelope with no save path able to clear the
+     *  journal (field evidence S6, v0.1.212 Codex Desktop). Rows the plan no
+     *  longer carries are deleted; the legacy orphans_json column migrates
+     *  onto the table on first ingest and is then cleared. Returns null: the
+     *  column is deprecated. */
     private applyOrphanBlocks(sessionId: string, incomingJson: string | null): null {
         const existing = this.db
             .prepare("SELECT block_id, one_json, full_json FROM orphan_blocks WHERE session_id = ?")
             .all(sessionId) as { block_id: string; one_json: string | null; full_json: string }[];
         const rowMap = new Map(existing.map((r) => [r.block_id, r]));
-        const all: Record<string, unknown> = {};
-        const col = this.getOrphansJson(sessionId);
-        if (col !== null) {
-            try {
-                const parsed = JSON.parse(col) as Record<string, unknown>;
-                if (parsed && typeof parsed === "object") Object.assign(all, parsed);
-            } catch { /* corrupt journal → start fresh (the read path skips bad entries too) */ }
-        }
+        const incoming: Record<string, unknown> = {};
         if (incomingJson !== null) {
             try {
                 const parsed = JSON.parse(incomingJson) as Record<string, unknown>;
-                if (parsed && typeof parsed === "object") Object.assign(all, parsed);
-            } catch { /* corrupt incoming → keep existing only */ }
+                if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) Object.assign(incoming, parsed);
+            } catch { /* corrupt authoritative input → treat as an empty set */ }
         }
         const upsert = this.db.prepare(
             "INSERT INTO orphan_blocks (session_id, block_id, one_json, full_json) VALUES (?, ?, ?, ?) " +
             "ON CONFLICT(session_id, block_id) DO UPDATE SET one_json = excluded.one_json, full_json = excluded.full_json",
         );
-        for (const [blockId, view] of Object.entries(all)) {
+        for (const [blockId, view] of Object.entries(incoming)) {
             const one = (view as { one?: unknown }).one;
             const full = (view as { full?: unknown }).full;
             const oneJson = one === undefined ? null : JSON.stringify(one);
@@ -1307,6 +1304,12 @@ export class UnifiedStore {
             if (row && row.one_json === oneJson && row.full_json === fullJson) continue;
             upsert.run(sessionId, blockId, oneJson, fullJson);
         }
+        const incomingIds = new Set(Object.keys(incoming));
+        const del = this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ? AND block_id = ?");
+        for (const row of existing) {
+            if (!incomingIds.has(row.block_id)) del.run(sessionId, row.block_id);
+        }
+        const col = this.getOrphansJson(sessionId);
         if (col !== null) {
             // Only the legacy migration step writes; steady-state columns are
             // already NULL (PR#6785 review: the unconditional UPDATE made
@@ -1908,9 +1911,9 @@ export class UnifiedStore {
                     ccrJson: s.ccrJson,
                     statsGuard: opts?.envelopeImport === true ? 1 : 0,
                     lastIngestedSeq: watermark,
-                    // #4216/#4242: orphan journal rides the normal upsert with
-                    // MERGE semantics (existing entries survive — LazyBlockContents
-                    // means the live map may not carry trimmed entries).
+                    // #4216/#4242/#5589-C: the plan carries the exact current
+                    // orphan set; applyOrphanBlocks replaces the table wholesale
+                    // so an authoritative clear drops pre-clear ghosts.
                     orphansJson: this.applyOrphanBlocks(s.sessionId, s.orphansJson ?? null),
                 });
 
