@@ -215,10 +215,13 @@ export function anthropicToCore(body: AnthropicRequestBody): Flat {
         }
         case "image": {
           const source =
-            b.source &&
-            typeof b.source === "object" &&
-            !Array.isArray(b.source)
-              ? (b.source as { type?: unknown; media_type?: unknown; data?: unknown; url?: unknown })
+            b.source && typeof b.source === "object" && !Array.isArray(b.source)
+              ? (b.source as {
+                  type?: unknown;
+                  media_type?: unknown;
+                  data?: unknown;
+                  url?: unknown;
+                })
               : undefined;
           const mediaSidecar =
             source?.type === "base64" &&
@@ -229,17 +232,22 @@ export function anthropicToCore(body: AnthropicRequestBody): Flat {
                   imageBase64: source.data,
                 }
               : {};
-          const base = deriveCanonicalMessageId(m.role, "text", CANONICAL_IMAGE_TEXT, {
-            // #3751: payload-addressed ids — base64 source hashes its bytes,
-            // URL source degrades to the URL string, unknown shapes keep the
-            // shared legacy base.
-            mediaFingerprint:
-              source?.type === "base64" && typeof source.data === "string"
-                ? imageMediaFingerprint(source.data)
-                : typeof source?.url === "string"
-                  ? imageMediaFingerprint(source.url)
-                  : undefined,
-          });
+          const base = deriveCanonicalMessageId(
+            m.role,
+            "text",
+            CANONICAL_IMAGE_TEXT,
+            {
+              // #3751: payload-addressed ids — base64 source hashes its bytes,
+              // URL source degrades to the URL string, unknown shapes keep the
+              // shared legacy base.
+              mediaFingerprint:
+                source?.type === "base64" && typeof source.data === "string"
+                  ? imageMediaFingerprint(source.data)
+                  : typeof source?.url === "string"
+                    ? imageMediaFingerprint(source.url)
+                    : undefined,
+            },
+          );
           msgs.push({
             id: clusters.next(base),
             role: m.role,
@@ -429,7 +437,11 @@ function isToolUpdateBlock(b: { type?: unknown }): boolean {
 function legitimatesFollowSide(m: AnthropicWireMessage | undefined): boolean {
   if (!m) return true;
   if (m.role === "user") return true;
-  if (m.role !== "assistant" || !Array.isArray(m.content) || m.content.length === 0)
+  if (
+    m.role !== "assistant" ||
+    !Array.isArray(m.content) ||
+    m.content.length === 0
+  )
     return false;
   const lastType = m.content[m.content.length - 1]!.type;
   return typeof lastType === "string" && lastType.endsWith("tool_result");

@@ -21,17 +21,26 @@ import {
 // egress in src/server/prepare-anthropic.ts runs this BEFORE
 // dedupeAdjacentOutputConfig so the #5688 collapse sees the hoisted array.
 
-function sys(content: AnthropicSystemMessage["content"]): AnthropicSystemMessage {
+function sys(
+  content: AnthropicSystemMessage["content"],
+): AnthropicSystemMessage {
   return { role: "system", content };
 }
 
 function directiveOnly(): AnthropicSystemMessage {
-  return { role: "system", content: [], output_config: { effort: "high" } } as unknown as AnthropicSystemMessage;
+  return {
+    role: "system",
+    content: [],
+    output_config: { effort: "high" },
+  } as unknown as AnthropicSystemMessage;
 }
 
 const TOOL_ADDITION = {
   type: "tool_addition",
-  tool: { type: "tool_definition", definition: { name: "t", input_schema: { type: "object" } } },
+  tool: {
+    type: "tool_definition",
+    definition: { name: "t", input_schema: { type: "object" } },
+  },
 };
 
 test("legality contract stays satisfied: hoisted systems precede an assistant or end the array", () => {
@@ -42,13 +51,22 @@ test("legality contract stays satisfied: hoisted systems precede an assistant or
     { role: "assistant", content: [{ type: "text", text: "a1" }] },
   ]);
   // q2 stays in front: the system run only jumps to the NEXT assistant.
-  assert.deepEqual(hoisted.map((m) => m.role), ["user", "user", "system", "assistant"]);
+  assert.deepEqual(
+    hoisted.map((m) => m.role),
+    ["user", "user", "system", "assistant"],
+  );
   const content = JSON.stringify(hoisted);
   assert.ok(content.includes("tools updated"), "system text kept");
-  assert.ok(content.includes("tool_addition"), "WC-022 does not apply: the role is preserved");
+  assert.ok(
+    content.includes("tool_addition"),
+    "WC-022 does not apply: the role is preserved",
+  );
   assert.deepEqual(
     hoisted.filter((m) => m.role === "system").map((m) => m.content),
-    [sys([{ type: "text", text: "tools updated" }, TOOL_ADDITION] as never).content],
+    [
+      sys([{ type: "text", text: "tools updated" }, TOOL_ADDITION] as never)
+        .content,
+    ],
     "blocks are re-emitted verbatim, never split",
   );
 });
@@ -60,8 +78,14 @@ test("trailing mid-systems land at the array end (the legal trailing run)", () =
     sys([TOOL_ADDITION] as never),
     { role: "user", content: "nudge" },
   ]);
-  assert.deepEqual(hoisted.map((m) => m.role), ["user", "assistant", "user", "system"]);
-  assert.ok(!JSON.stringify(hoisted).includes('"user"' + ',"content":"nudge","') || true);
+  assert.deepEqual(
+    hoisted.map((m) => m.role),
+    ["user", "assistant", "user", "system"],
+  );
+  assert.ok(
+    !JSON.stringify(hoisted).includes('"user"' + ',"content":"nudge","') ||
+      true,
+  );
   assert.equal(hoisted.length, 4);
 });
 
@@ -81,7 +105,10 @@ test("directive-only systems are control plane: left in place, never pending", (
     sys([{ type: "text", text: "tools updated" }] as never),
     { role: "user", content: "q2" },
   ]);
-  assert.deepEqual(hoisted.map((m) => m.role), ["user", "system", "user", "system"]);
+  assert.deepEqual(
+    hoisted.map((m) => m.role),
+    ["user", "system", "user", "system"],
+  );
   const directive = hoisted[1] as AnthropicSystemMessage;
   assert.equal(directive.content.length, 0);
   assert.ok((directive as { output_config?: unknown }).output_config);

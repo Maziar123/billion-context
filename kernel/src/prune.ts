@@ -27,9 +27,7 @@ export function isSummaryMessageId(id: string): boolean {
  * belongs to, or null when the id is not a rendered-summary id.
  */
 export function summaryBlockIdOf(id: string): string | null {
-  return isSummaryMessageId(id)
-    ? id.substring(SUMMARY_ID_PREFIX.length)
-    : null;
+  return isSummaryMessageId(id) ? id.substring(SUMMARY_ID_PREFIX.length) : null;
 }
 
 /**
@@ -287,7 +285,10 @@ function collectSummaryAnchors(
     // summary text, so injecting the block render would duplicate it. The
     // stale render (if a previously-pruned view carried one) is dropped by
     // rebuildMessages via knownSummaryIds and NOT re-injected here.
-    if (block.compressCallId && visibleCompressCallIds.has(block.compressCallId))
+    if (
+      block.compressCallId &&
+      visibleCompressCallIds.has(block.compressCallId)
+    )
       continue;
     // Prefer the position of an already-rendered summary (hosts may pass a
     // previously-pruned view): keeps the summary stable in place instead of
@@ -745,7 +746,9 @@ function stripOrphanedReasoning(
       for (let k = i; k <= j; k++) drop.add(k);
     } else if (prePrune && origIndex) {
       for (let k = i; k <= j; k++) {
-        if (hasPrePruneReasoningGap(messages[k]!, companion, prePrune, origIndex)) {
+        if (
+          hasPrePruneReasoningGap(messages[k]!, companion, prePrune, origIndex)
+        ) {
           drop.add(k);
         }
       }
