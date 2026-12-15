@@ -9,6 +9,8 @@ import { compressResult, type ProxyToolResult } from "./proxy-tool-result.js";
 import { imagePlaceholders } from "./image-note.js";
 import { describeExternalSummaryFailure, externalSummaryFailureAdvice, summaryLengthBudgetClause, type SummaryWork } from "./external-summary.js";
 import { newExternalCallId } from "./external-summary-marker.js";
+import { asyncCompressEnabled, queueAsyncCompression, queuedRange, type QueuedRange } from "./async-compress.js";
+import { unpromptedGateOf } from "./unprompted-gate.js";
 
 // Re-exported for callers that historically imported it here; the canonical
 // home is the leaf module (kept import-graph-light for display surfaces).
@@ -34,7 +36,9 @@ function withOptionalSummaries(input: unknown): unknown {
     return Array.isArray(content) ? { ...object, content: content.map(fill) } : fill(object);
 }
 
-/** Called under the host session lock; generation is separate from kernel commit. */
+/** Called under the host session lock; generation is separate from kernel
+ *  commit. #3000: with `compress.externalSummary.async` on and a host that can
+ *  commit later (ctx.asyncCommit), generation leaves the lock entirely. */
 export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx, callId?: string, signal?: AbortSignal): Promise<ProxyToolResult> {
     if (signal?.aborted) return compressResult("[Compression FAILED: cancelled. Nothing compressed.]", "refused", 0);
     // The plan rides the request Config rail (#833: ctx.config is the
@@ -72,6 +76,7 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
     });
     const work: SummaryWork[] = [];
     const valid: ParsedRange[] = [];
+    const queued: QueuedRange[] = [];
     let hasProbeChanges = false;
     // Kernel protection and aggregate size checks must see the complete batch.
     const probes = resolved.translatedRanges.map((range, index) => {
@@ -118,6 +123,7 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
                 .map(({ topic, summary }) => ({ topic, summary })),
         });
         valid.push(range);
+        queued.push(queuedRange(range, probes[index], blocks, state));
         // #3635: state the EXACT cap the validator enforces in the instructions
         // — the preflight path has told its summarizers this number since #1775;
         // without it the compress path asked for output it could never accept.
@@ -133,6 +139,16 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
         // without the configured external summary.
         if (!hasProbeChanges) return applyRanges({ ...parsed, ranges: probes }, ctx);
         return compressResult("[Compression FAILED: no selected range passed the existing kernel protection checks. Nothing compressed.]", "refused", 0);
+    }
+    const config = ctx.config as ResolvedKernelConfig;
+    if (ctx.asyncCommit && asyncCompressEnabled(config.externalSummary)) {
+        // The synchronous path meets the unprompted gate inside applyRanges at
+        // commit; an async commit runs outside the model's call, so the gate
+        // is judged here, before any summary is paid for.
+        const gate = unpromptedGateOf(ctx.session);
+        if (gate.requireNudge && !gate.armed) return applyRanges(parsed, ctx);
+        return queueAsyncCompression({ ctx, host: ctx.asyncCommit, plan, budgetMs: config.externalSummary?.budget.totalTimeoutMs ?? 0,
+            parsed, probes, ranges: queued, work });
     }
     const batch = await plan.summarize(work, signal);
     if (signal?.aborted || ctx.session.state !== state || ctx.session.revisionEpoch !== revision) {

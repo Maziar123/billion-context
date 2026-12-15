@@ -40,6 +40,10 @@ export interface ExternalSummarySettings {
      *  auto-fold (nudges come back). */
     autoFold?: boolean;
     autoFoldTargetTokens?: number;
+    /** [#3000] Asynchronous compress on the plugin tool route: the compress
+     *  call returns at once and the fold commits later, only while still
+     *  valid (src/async-compress.ts). Env BILI_COMPRESS_ASYNC overrides. */
+    async?: boolean;
 }
 
 /** A chain as it sits in the config file: model references into the named
@@ -52,6 +56,7 @@ export interface ExternalSummaryChain {
     concurrency?: number;
     autoFold?: boolean;
     autoFoldTargetTokens?: number;
+    async?: boolean;
 }
 
 const SUMMARY_DEFAULT_BUDGET: Readonly<SummaryBudget> = {
@@ -121,6 +126,13 @@ function parseAutoFold(settings: Record<string, unknown>): { autoFold?: boolean;
     return { autoFold, ...(autoFoldTargetTokens !== undefined ? { autoFoldTargetTokens } : {}) };
 }
 
+/** [#3000] Same enabled-gate as autoFold; only `true` is carried. */
+function parseAsync(settings: Record<string, unknown>): { async?: boolean } {
+    if (settings.async === undefined) return {};
+    if (typeof settings.async !== "boolean") throw new Error("External summary async must be boolean");
+    return settings.async ? { async: true } : {};
+}
+
 /** [#2657] Pool sizing rides the same enabled-gate as autoFold: parsed only
  *  on an enabled chain, absent → undefined → the executor's base size. */
 function parseConcurrency(settings: Record<string, unknown>): { concurrency?: number } {
@@ -170,7 +182,7 @@ function noteAutoFoldIgnored(settings: Record<string, unknown>): void {
  *  against the providers table at expansion time (expandExternalSummaryChain). */
 export function parseExternalSummaryChain(value: unknown): ExternalSummaryChain {
     const settings = object(value);
-    knownKeys(settings, ["enabled", "targets", "budget", "concurrency", "autoFold", "autoFoldTargetTokens"]);
+    knownKeys(settings, ["enabled", "targets", "budget", "concurrency", "autoFold", "autoFoldTargetTokens", "async"]);
     if (settings.enabled !== undefined && typeof settings.enabled !== "boolean") throw new Error("External summary enabled must be boolean");
     const enabled = settings.enabled === true;
     if (!enabled) {
@@ -190,7 +202,7 @@ export function parseExternalSummaryChain(value: unknown): ExternalSummaryChain 
         if (slash <= 0 || slash === target.length - 1) throw new Error(`External summary target "${target}" must reference a provider and model as "provider/model"`);
         return target;
     });
-    return { enabled, targets, budget: parseBudget(settings.budget), ...parseConcurrency(settings), ...parseAutoFold(settings) };
+    return { enabled, targets, budget: parseBudget(settings.budget), ...parseConcurrency(settings), ...parseAutoFold(settings), ...parseAsync(settings) };
 }
 
 /** Expand chain references against the named providers table. THROWS on an
@@ -222,7 +234,8 @@ export function expandExternalSummaryChain(chain: ExternalSummaryChain, recipes:
         return { name, protocol: recipe.api, url: derivedSummaryEndpoint(recipe, model, stream), model, ...(inlineKey !== undefined ? { apiKey: inlineKey } : { credentialRef }), contextWindow, outputTokens, stream };
     });
     return { enabled: true, targets, budget: chain.budget ?? SUMMARY_DEFAULT_BUDGET
-        , ...(chain.concurrency !== undefined ? { concurrency: chain.concurrency } : {}), ...parseAutoFold(chain as unknown as Record<string, unknown>) };
+        , ...(chain.concurrency !== undefined ? { concurrency: chain.concurrency } : {}), ...parseAutoFold(chain as unknown as Record<string, unknown>)
+        , ...(chain.async === true ? { async: true } : {}) };
 }
 
 /** Derive the full request endpoint from a recipe's baseUrl + api type —
@@ -257,7 +270,7 @@ function derivedSummaryEndpoint(recipe: NamedProviderRecipe, model: string, stre
 export function parseExternalSummarySettings(value: unknown, options: { inlineKeys?: boolean } = {}): ExternalSummarySettings {
     const inlineKeys = options.inlineKeys === true;
     const settings = object(value);
-    knownKeys(settings, ["enabled", "targets", "budget", "concurrency", "autoFold", "autoFoldTargetTokens"]);
+    knownKeys(settings, ["enabled", "targets", "budget", "concurrency", "autoFold", "autoFoldTargetTokens", "async"]);
     if (settings.enabled !== undefined && typeof settings.enabled !== "boolean") throw new Error("External summary enabled must be boolean");
     const enabled = settings.enabled === true;
     if (!enabled) {
@@ -301,7 +314,7 @@ export function parseExternalSummarySettings(value: unknown, options: { inlineKe
         }
         return { name, protocol, url: url.href, model, ...(inlineKey !== undefined ? { apiKey: inlineKey } : { credentialRef }), contextWindow, outputTokens, stream: target.stream === true };
     });
-    return { enabled: true, targets, budget: parseBudget(settings.budget), ...parseConcurrency(settings), ...parseAutoFold(settings) };
+    return { enabled: true, targets, budget: parseBudget(settings.budget), ...parseConcurrency(settings), ...parseAutoFold(settings), ...parseAsync(settings) };
 }
 
 const seenExpansionWarnings = new Set<string>();

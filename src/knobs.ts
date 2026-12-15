@@ -129,6 +129,15 @@ export function replayBaseDelayMs(): number {
     return Number.isFinite(v) && v >= 0 ? v : REPLAY_BASE_DELAY_MS;
 }
 
+/** [#3000] BILI_COMPRESS_ASYNC > compress.externalSummary.async > false. The
+ *  file tier rides the external-summary chain (global/provider/model
+ *  cascade), so this knob returns only the env tier: undefined when unset. */
+export function compressAsyncOverride(): boolean | undefined {
+    const envRaw = process.env.BILI_COMPRESS_ASYNC;
+    if (envRaw === undefined) return undefined;
+    return envRaw === "1" || envRaw === "true";
+}
+
 /** BILI_PREFLIGHT_EMERGENCY_DIGEST > network.emergencyDigest > false (owner decision
  *  2026-11-22: the #2383 CPU digest regime is a model-visible hard truncation —
  *  default off; "1"/"true" env or an explicit file true restores it). */

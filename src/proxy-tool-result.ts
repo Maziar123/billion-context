@@ -4,7 +4,8 @@
 // partial / refused) because a partially-applied fold is neither; every other
 // tool is binary success | failure. Consumers that only know the old envelope
 // shape ignore the extra fields and keep working off result text.
-type CompressOutcomeKind = "applied" | "partial" | "refused";
+// #3000: "queued" = accepted for asynchronous commit; not a failure.
+type CompressOutcomeKind = "applied" | "partial" | "refused" | "queued";
 export type ToolOutcomeKind = CompressOutcomeKind | "success" | "failure";
 
 /** #2752: defensive parse of the endpoint's machine-readable `outcome` field —
@@ -12,7 +13,7 @@ export type ToolOutcomeKind = CompressOutcomeKind | "success" | "failure";
  *  the field, typos, numbers) degrades to absent so old envelopes keep their
  *  exact shape and no new behavior is inferred from garbage. */
 export function parseToolOutcome(value: unknown): ToolOutcomeKind | undefined {
-    return value === "applied" || value === "partial" || value === "refused" || value === "success" || value === "failure" ? value : undefined;
+    return value === "applied" || value === "partial" || value === "refused" || value === "queued" || value === "success" || value === "failure" ? value : undefined;
 }
 
 /** #2752: defensive parse of the endpoint's `blocksCreated` counter — a finite

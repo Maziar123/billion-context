@@ -328,6 +328,7 @@
 | `compress.outputSteering` | object { enabled?, verbosityLevel?, effortRouting? } | enabled false · verbosityLevel 2 | — | システムプロンプトの末尾に簡潔性の指示を追加する；機械的な継続要求をクランプする。 |
 | `compress.priceProfile` | { w?, r?, q? } | unset (registry, kernel fallback {1, 0.1, 4}) | — | w/r/q 比率を入力価格（書き込み/キャッシュ読み取り/出力）に対して正規化する；レポート専用であり、トリガーやワイヤーには影響を与えない。 |
 | `compress.externalSummary` | object | opt-in (disabled) | — | プロバイダテーブルから参照される個別設定モデルに圧縮サマリーを送信する；3つの圧縮レベルすべてでチェーン全体の置換セマンティクスを持つ。 |
+| `compress.externalSummary.async` | boolean | false (env BILI_COMPRESS_ASYNC=1 overrides) | BILI_COMPRESS_ASYNC | #3000：プラグインツール経路での非同期圧縮。compress 呼び出しは検証し外部サマリーをキューに入れて即座に返る（outcome "queued"）；サマリーが準備でき次第、キューされた範囲が変わっていない場合のみフォールドをコミットし、モデルは次のリクエストで結果を 1 行受け取る。プリフライトのフォールドが必要なリクエストは、先にそのセッションのキュー済みジョブを待つ。オフ：同期経路は変更なし。 |
 | `compress.acknowledgePromptsRisk` | boolean | false | — | カスタムプロンプトが有効になる前に true である必要がある。 |
 | `compress.absorb.enabled` | boolean | false | — | 吸収蒸留ブロックを有効にする。 |
 | `compress.absorb.minToolTokens` | number | 1000 | — | 吸収の対象となるツール結果の最小推定トークンサイズ。 |
@@ -1993,6 +1994,7 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `BILI_CLIENT_ERROR_BACKSTOP_MS` | `network.clientErrorBackstopMs` | 30000 |
 | `BILI_CODEARTS_REF` | `resign` | {} (armed; built-in scheme sdk-hmac-sha256) |
 | `BILI_CODEX_COMPACT` | `codexCompact` | "intercept" |
+| `BILI_COMPRESS_ASYNC` | `compress.externalSummary.async` | false (env BILI_COMPRESS_ASYNC=1 overrides) |
 | `BILI_DECODED_BODY_BYTES` | `network.decodedBodyBytes` | 10737418240 |
 | `BILI_DECOMPRESS_TMP_CAP` | `decompressTmpCap` | 50 |
 | `BILI_DEGENERATE_TURN` | `compat.degenerateTurn` | error |

@@ -29,7 +29,7 @@ import { effectiveRulesEnabled, executeRule } from "../rules-feature.js";
 import { ccrEnabled, drainPendingRetrievals, executeRetrieve, imageRescaleToolArmed, retrieveToolName } from "../store.js";
 import { applyImageRescalePass, executeReadOriginalImage } from "../image-rescale.js";
 import { recordThreadTail } from "../server/thread-tracking.js";
-import { applyRanges } from "../stream.js";
+import { applyRanges, type AsyncCommitHost } from "../stream.js";
 import { applyConfiguredCompression } from "../external-summary-compress.js";
 import { executeAcpRetire, executeAcpRestore, executeAcpRewrite, effectiveBlockOpsConfig } from "../acp-block-ops.js";
 import { executeSearchContextTarget, resolveDecompress } from "../decompress-shared.js";
@@ -234,6 +234,8 @@ function activeAbsorbToolName(session: Session, config: Config): string | undefi
 const MALFORMED_PROXY_TOOL_ARGS_REPLAY = '{"_bili":"model produced non-JSON tool-call arguments; replaced with this valid placeholder so the continuation request stays parseable — see the tool result"}';
 
 export interface LoopCtx {
+    /** #3000: see RewriteCtx.asyncCommit — only the plugin tool route sets it. */
+    asyncCommit?: AsyncCommitHost;
     core: CompressionCore;
     config: Config;
     messages: CoreMessage[];

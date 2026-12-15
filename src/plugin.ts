@@ -19,7 +19,8 @@ import { externalSummaryEnabled, externalSummaryMaxToolDurationMs, withExternalS
 import { salvageCompressArgs } from "./plugin-compress-salvage.js";
 import { absorbEnabled, effectiveAbsorbConfig, isProxyToolFor } from "./absorb.js";
 import { effectiveRulesEnabled, rulesEnabled } from "./rules-feature.js";
-import { executeProxyToolAsync } from "./loop/core.js";
+import { executeProxyToolAsync, type LoopCtx } from "./loop/core.js";
+import type { AsyncCommitHost } from "./stream.js";
 import type { ProxyToolResult } from "./proxy-tool-result.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
 import { composeStreamFilters, containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, type TagEchoFilter } from "./loop/tag-echo-filter.js";
@@ -2652,6 +2653,52 @@ export async function handlePluginTool(
     delete args.conversation_id;
     const callId = typeof parsed.toolCallId === "string" ? parsed.toolCallId : `${PLUGIN_FOLD_CALLID_PREFIX}${Date.now().toString(36)}`;
     acquireInFlight(session);
+    const owner = session;
+    // Read the remembered snapshot UNDER the session lock: the model request
+    // rewrites remembered atomically under this same lock
+    // (rememberPluginMessages), so a racing tool call — or a later async
+    // compress commit (#3000) — sees a consistent state instead of a
+    // stale/empty window.
+    const toolCtx = (asyncCommit?: AsyncCommitHost): LoopCtx => {
+        const mem = owner.transient?.pluginMessages;
+        const rawMessages = mem ? (mem.processed.length > 0 ? mem.processed : mem.original) : (owner.pluginSnapshot ?? []);
+        return {
+            core: deps.core,
+            // #833: run proxy tools under the session's last resolved Config
+            // (same values the wire path used), not the base kernelConfig.
+            config: effectiveConfig(owner, deps.config),
+            // #7439 follow-up (C6): egress-on sessions number their live
+            // messages in the op log (the renumbered citation space — the
+            // system row holds 0). Stamp that space onto the fold's cores
+            // BEFORE the kernel runs — the same way the four wire lanes stamp
+            // their processTurn input. The kernel attests a fold block's
+            // startSeq/endSeq only from cores that carry ledgerSeq; without
+            // this, a plugin-channel fold on an egress-on session lands an
+            // unattested block ([-1,-1]).
+            messages: stampEgressSeqs(getStore()?.egressOpLogStore(), owner.id, rawMessages),
+            // #2627: compress against the RAW history, not the processed
+            // outbound view — on the Responses wire that view carries the
+            // synthetic acp_turn_sep_* ordering separators, which would be
+            // registered into new blocks' coverage and read back as
+            // permanent drift against the client's unchanged history
+            // (same split as the relay loop ctx).
+            compressMessages: mem && mem.original.length > 0 ? stampEgressSeqs(getStore()?.egressOpLogStore(), owner.id, mem.original) : undefined,
+            session: owner,
+            log: (m) => deps.log("info", `[${owner.id}] [plugin] ${m}`),
+            ...(asyncCommit ? { asyncCommit } : {}),
+        };
+    };
+    // #3000: an async compress commits later under the lock, against the
+    // conversation as it stands then; the credit it frees is netted the same
+    // way as a synchronous fold's.
+    const asyncCommit: AsyncCommitHost = (commit) => withSessionLock(owner, () => {
+        const before = currentContextObservation(owner);
+        const creditBefore = owner.stats.compressCreditTokens ?? 0;
+        commit(toolCtx());
+        const creditDelta = (owner.stats.compressCreditTokens ?? 0) - creditBefore;
+        if (before && creditDelta !== 0) recordContextObservation(owner, Math.max(0, before.tokens - creditDelta), "estimate");
+        markDirty(owner);
+    });
     let result: ProxyToolResult | undefined;
     let retrievalExport: RetrievalExport | undefined;
     try {
@@ -2667,41 +2714,11 @@ export async function handlePluginTool(
                     return undefined;
                 }
             }
-            // Read the remembered snapshot UNDER the session lock: the model
-            // request rewrites remembered atomically under this same lock
-            // (rememberPluginMessages), so a racing tool call sees a consistent
-            // state instead of a stale/empty window.
-            const mem = session.transient?.pluginMessages;
-            const rawMessages = mem ? (mem.processed.length > 0 ? mem.processed : mem.original) : (session.pluginSnapshot ?? []);
-            // #7439 follow-up (C6): egress-on sessions number their live
-            // messages in the op log (the renumbered citation space — the
-            // system row holds 0). Stamp
-            // that space onto the fold's cores BEFORE the kernel runs — the
-            // same way the four wire lanes stamp their processTurn input.
-            // The kernel attests a fold block's startSeq/endSeq only from
-            // cores that carry ledgerSeq; without this, a plugin-channel fold
-            // on an egress-on session lands an unattested block ([-1,-1]).
-            const messages = stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, rawMessages);
             const before = currentContextObservation(session);
             const creditBefore = session.stats.compressCreditTokens ?? 0;
             const compressBefore = session.lastCompress;
             const pendingBefore = new Set(session.pendingRetrievals.map((p) => p.ref));
-            const toolResult = await executeProxyToolAsync(tool, args, {
-                core: deps.core,
-                // #833: run proxy tools under the session's last resolved Config
-                // (same values the wire path used), not the base kernelConfig.
-                config: effectiveConfig(session, deps.config),
-                messages,
-                // #2627: compress against the RAW history, not the processed
-                // outbound view — on the Responses wire that view carries the
-                // synthetic acp_turn_sep_* ordering separators, which would be
-                // registered into new blocks' coverage and read back as
-                // permanent drift against the client's unchanged history
-                // (same split as the relay loop ctx).
-                compressMessages: mem && mem.original.length > 0 ? stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, mem.original) : undefined,
-                session,
-                log: (m) => deps.log("info", `[${session.id}] [plugin] ${m}`),
-            }, callId, undefined, deps.signal);
+            const toolResult = await executeProxyToolAsync(tool, args, toolCtx(asyncCommit), callId, undefined, deps.signal);
             if (nativeCaller && tool === retrieveToolName(session) && typeof args.ref === "string") {
                 // Preserve the session's export before a same-ref concurrent lookup.
                 const retrieved = applyRetrieve({ store: contentStoreOf(session), ref: args.ref, exportDir: path.join(stateDir(), "retrieve") });
