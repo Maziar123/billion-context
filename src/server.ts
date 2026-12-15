@@ -88,6 +88,7 @@ import { auditStartupSummaryCredentials } from "./external-summary-credentials.j
 import { applyRanges } from "./stream.js";
 import { attachSubagentSessions } from "./subagent-sessions.js";
 import { buildSessionCacheReport, handleAcpCache, learnedImageReserve, noteClientAbort, readKeySwitchStats, readModelSwitchStats, setEgressUsageSink, setEgressUsageStatsSink, settleUsageReport } from "./cache-ledger.js";
+import { settleAsyncJobsForPreflight } from "./async-compress.js";
 import { extractBillingAttributionBlock, extractSummaryFromSse, preflightCompress, estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, describeCoreTextDuplication, estimateRawBodyTokens, estimateRawBodyBreakdown, type PreflightDeps, type PreflightResult, type RawBodyBreakdown } from "./preflight.js";
 import { epochConfirmPending } from "./fold-reconcile.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
@@ -4733,6 +4734,18 @@ export async function preflightCompressIfNeeded(
     // #5974: when the corrective pass below folds nothing, its probe rebuild IS the final outbound — reuse it instead of paying for another prepare over a multi-MB body.
     let pendingRebuild: Prepared | undefined;
     try {
+        // #3000: a queued async compress may already cover the span this fold
+        // would pick. Wait for this session's jobs up to their own budget,
+        // commit them, and re-judge the request on the rebuilt view (the
+        // recursion finds no live job, so it runs once); the keep-alive hold
+        // armed above stays up because the recursion runs inside this try.
+        const asyncFolds = await settleAsyncJobsForPreflight({ core, config, messages: prepared.originalMessages, session, log: (m) => log("info", `[${session.id}] ${m}`) }, clientAbort.signal);
+        if (asyncFolds > 0) {
+            const rebuilt = await runPrepare(true);
+            session.stats.requests -= 1;
+            return await preflightCompressIfNeeded(rebuilt, runPrepare, req, inboundBody, res, opts, core, config, configuredWindow, model,
+                resolvedNativeWindow, windowShrinkReason, route, affinity, anonymous, log, instanceId, v1Meta);
+        }
         result = await preflightCompress(preflightDeps, prepared.originalMessages);
         // #5974 (#4543-①): view-vs-reconstruction convergence. The walk's fit exit judges on its own blind processTurn(originalMessages) view, which can undershoot the full-pipeline reconstruction — fold-reconcile id churn re-enters unfolded mass the two pipelines disagree about. When the fresh rebuild measures over the window while the view exited early-fit with foldable mass left, run ONE corrective second pass seeded with the measured divergence as its exit bar: the fit judgment is forced through the post-reconstruction single source of truth (issue expectation clause ②). Bounded: the divergence must clear max(10K tok, 2% of window), unknown-baseline sessions keep their legacy upper-bound regime (#553), and a corrective pass that folds nothing falls through unchanged to the arms below.
         if (result.compressedRanges > 0 && !unknownBaseline && result.failure === undefined && result.rangesRemaining > 0) {

@@ -23,7 +23,15 @@ import { applyConfiguredCompression } from "./external-summary-compress.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
 
+/** #3000 host seam: run `commit` later under the session lock with a ctx
+ *  built from the session's CURRENT remembered conversation. Only hosts that
+ *  can rebuild that view (the plugin tool route) provide it; without it
+ *  compress stays synchronous. */
+export type AsyncCommitHost = (commit: (ctx: RewriteCtx) => void) => Promise<void>;
+
 export type RewriteCtx = {
+    /** #3000: present only on hosts that can commit an async compress later. */
+    asyncCommit?: AsyncCommitHost;
     core: CompressionCore;
     config: Config;
     messages: CoreMessage[];

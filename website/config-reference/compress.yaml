@@ -512,8 +512,16 @@ entries:
     desc_en: "Sends compression summaries to separately configured models referenced from the providers table; whole-chain replace semantics at all three compress levels."
     desc_zh: "把压缩摘要交给 providers 表引用的独立配置模型；三级 compress 均为整链替换语义。"
     desc_ja: "プロバイダテーブルから参照される個別設定モデルに圧縮サマリーを送信する；3つの圧縮レベルすべてでチェーン全体の置換セマンティクスを持つ。"
-    site_en: "<code>externalSummary</code> — optional chain of external summary models, each target a \"provider/model\" reference into the <code>providers</code> table; disabled unless <code>enabled</code> is true, targets tried in order with fall-through (<span class='mech'>enabled, targets, budget {totalTimeoutMs, targetTimeoutMs, maxSummaryBytes}, concurrency, autoFold, autoFoldTargetTokens</span>). Whole-chain replace semantics at all three compress levels."
-    site_zh: "<code>externalSummary</code> —— 可选的外部摘要模型链，每个目标为指向 <code>providers</code> 表的 \"provider/model\" 引用；<code>enabled</code> 为 true 才启用，目标按顺序尝试、失败落到下一个（<span class='mech'>enabled, targets, budget {totalTimeoutMs, targetTimeoutMs, maxSummaryBytes}, concurrency, autoFold, autoFoldTargetTokens</span>）。三级 compress 均为整链替换语义。"
+    site_en: "<code>externalSummary</code> — optional chain of external summary models, each target a \"provider/model\" reference into the <code>providers</code> table; disabled unless <code>enabled</code> is true, targets tried in order with fall-through (<span class='mech'>enabled, targets, budget {totalTimeoutMs, targetTimeoutMs, maxSummaryBytes}, concurrency, autoFold, autoFoldTargetTokens, async</span>). Whole-chain replace semantics at all three compress levels."
+    site_zh: "<code>externalSummary</code> —— 可选的外部摘要模型链，每个目标为指向 <code>providers</code> 表的 \"provider/model\" 引用；<code>enabled</code> 为 true 才启用，目标按顺序尝试、失败落到下一个（<span class='mech'>enabled, targets, budget {totalTimeoutMs, targetTimeoutMs, maxSummaryBytes}, concurrency, autoFold, autoFoldTargetTokens, async</span>）。三级 compress 均为整链替换语义。"
+  - key: compress.externalSummary.async
+    type: boolean
+    default: "false (env BILI_COMPRESS_ASYNC=1 overrides)"
+    env: BILI_COMPRESS_ASYNC
+    group: compress
+    desc_en: "#3000: asynchronous compress on the plugin tool route. The compress call validates, queues the external summary and returns at once (outcome \"queued\"); the fold commits as soon as the summary is ready, only while the queued span is unchanged, and one outcome line reaches the model on its next request. A request that needs a preflight fold first waits for the session's queued jobs. Off: the synchronous path, unchanged."
+    desc_zh: "#3000：插件工具路由上的异步压缩。compress 调用完成校验、把外部摘要排队后立即返回（outcome \"queued\"）；摘要就绪后立即提交折叠，前提是排队的区间未变；模型在下一次请求时收到一行结果。需要 preflight 折叠的请求会先等待该会话的排队任务。关闭：同步路径不变。"
+    desc_ja: "#3000：プラグインツール経路での非同期圧縮。compress 呼び出しは検証し外部サマリーをキューに入れて即座に返る（outcome \"queued\"）；サマリーが準備でき次第、キューされた範囲が変わっていない場合のみフォールドをコミットし、モデルは次のリクエストで結果を 1 行受け取る。プリフライトのフォールドが必要なリクエストは、先にそのセッションのキュー済みジョブを待つ。オフ：同期経路は変更なし。"
   - key: compress.acknowledgePromptsRisk
     type: boolean
     default: "false"

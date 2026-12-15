@@ -331,6 +331,7 @@ This index is generated from `website/config-reference/*.yaml` — edit the seed
 | `compress.outputSteering` | object { enabled?, verbosityLevel?, effortRouting? } | enabled false · verbosityLevel 2 | — | Appends a conciseness directive to the system-prompt tail; clamps mechanical continuation requests. |
 | `compress.priceProfile` | { w?, r?, q? } | unset (registry, kernel fallback {1, 0.1, 4}) | — | w/r/q ratios normalized to the input price (write/cache-read/output); report-only — never affects triggers or the wire. |
 | `compress.externalSummary` | object | opt-in (disabled) | — | Sends compression summaries to separately configured models referenced from the providers table; whole-chain replace semantics at all three compress levels. |
+| `compress.externalSummary.async` | boolean | false (env BILI_COMPRESS_ASYNC=1 overrides) | BILI_COMPRESS_ASYNC | #3000: asynchronous compress on the plugin tool route. The compress call validates, queues the external summary and returns at once (outcome "queued"); the fold commits as soon as the summary is ready, only while the queued span is unchanged, and one outcome line reaches the model on its next request. A request that needs a preflight fold first waits for the session's queued jobs. Off: the synchronous path, unchanged. |
 | `compress.acknowledgePromptsRisk` | boolean | false | — | Must be true before custom prompts take effect. |
 | `compress.absorb.enabled` | boolean | false | — | Enable the absorb distillation block. |
 | `compress.absorb.minToolTokens` | number | 1000 | — | Minimum estimated token size of a tool result eligible for absorption. |
@@ -2015,6 +2016,7 @@ File keys resolve only when the matching env var is unset. Defaults in parenthes
 | `BILI_CLIENT_ERROR_BACKSTOP_MS` | `network.clientErrorBackstopMs` | 30000 |
 | `BILI_CODEARTS_REF` | `resign` | {} (armed; built-in scheme sdk-hmac-sha256) |
 | `BILI_CODEX_COMPACT` | `codexCompact` | "intercept" |
+| `BILI_COMPRESS_ASYNC` | `compress.externalSummary.async` | false (env BILI_COMPRESS_ASYNC=1 overrides) |
 | `BILI_DECODED_BODY_BYTES` | `network.decodedBodyBytes` | 10737418240 |
 | `BILI_DECOMPRESS_TMP_CAP` | `decompressTmpCap` | 50 |
 | `BILI_DEGENERATE_TURN` | `compat.degenerateTurn` | error |
