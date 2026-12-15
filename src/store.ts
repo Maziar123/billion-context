@@ -37,8 +37,10 @@ export function storeEffectiveCcr(session: Session, ccr: CcrSettings | undefined
     // an unrelated conversation point. [#1343] The drop is now OBSERVABLE —
     // every acked-but-undelivered ref is logged with its reason and a
     // corrective note is queued, instead of a silent truncate.
+    // Plain carriers (#1207 range restores, #3000 async-compress outcomes) are not CCR content:
+    // they keep riding the next plugin-lane request whether or not CCR is armed.
     if (!ccr) {
-        const carrierRefs = carrierOf(session).map((p) => p.ref);
+        const carrierRefs = carrierOf(session).filter((p) => p.ccr).map((p) => p.ref);
         const ledgerRefs = readLedger(session).map((e) => e.ref);
         const allRefs = [...new Set([...carrierRefs, ...ledgerRefs])];
         if (allRefs.length > 0) dropRetrievals(session, allRefs, "CCR disarmed before delivery");

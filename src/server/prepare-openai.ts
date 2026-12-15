@@ -881,9 +881,12 @@ export async function prepareOpenai(
         // [#1271/#1343] plugin mode: acp_retrieve already acked via the tool API; snapshot
         // the queued full text onto THIS forward (stays in the queue until commit/drop, so an
         // upstream failure drops-and-logs it instead of vanishing it).
-        if (pluginMode && ccrEnabled(session)) {
-            reconcileReloadedRetrievals(session);
-            pruneExpiredRetrievals(session);
+        // #3000: plain carriers (range restores, async-compress outcomes) ride even with CCR off.
+        if (pluginMode) {
+            if (ccrEnabled(session)) {
+                reconcileReloadedRetrievals(session);
+                pruneExpiredRetrievals(session);
+            }
             attachedRetrievals = snapshotPendingRetrievals(session);
             if (attachedRetrievals.length > 0) processedMessages = [...processedMessages, ...attachedRetrievals.map((i) => i.injection)];
         }
