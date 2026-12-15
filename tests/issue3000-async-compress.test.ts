@@ -18,6 +18,7 @@ import { applyConfiguredCompression } from "../src/external-summary-compress.ts"
 import { SummaryCredentialStore } from "../src/external-summary-credentials.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { createSession, withSessionLock, type Session } from "../src/session.ts";
+import { commitRetrievals, snapshotPendingRetrievals, storeEffectiveCcr } from "../src/store.ts";
 import { applyRanges, type AsyncCommitHost, type RewriteCtx } from "../src/stream.ts";
 import { rmrf } from "./tmp-rm.ts";
 
@@ -146,6 +147,12 @@ test("#3000: switch on — the call returns QUEUED before the summary, then the 
     assert.equal(receipts(h.session).length, 1);
     assert.match(receipts(h.session)[0], /^\[Async compress ac\S+: applied 1\/1 range\(s\)\./);
     assert.equal(h.session.metadata.asyncCompressJobs, undefined, "settled jobs leave no persisted marker");
+    // The next request stamps CCR off (its default): the outcome must still ride it, then settle once.
+    storeEffectiveCcr(h.session, undefined);
+    const attached = snapshotPendingRetrievals(h.session);
+    assert.equal(attached.length, 1, "a CCR-off request still carries the outcome");
+    commitRetrievals(h.session, attached.map((pending) => pending.ref));
+    assert.equal(receipts(h.session).length, 0, "delivered once, then gone");
 });
 
 test("#3000: a second call over a span a live job covers is refused with the job id (A4)", async () => {
