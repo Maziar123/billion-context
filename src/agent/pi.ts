@@ -15,6 +15,7 @@ import { packageRootFrom } from "../version.js";
 import { onNudgeInjected, type NudgeDebugEvent } from "../nudge-debug.js";
 import { createEnvelopeAttach, zipWireEntries, type EnvelopeEntry } from "./envelope-attach.js";
 import { awaitNativeProxyOrigin } from "./native-bootstrap.js";
+import { boundaryFromCompactionEntry, boundaryToNotifyPayload, classifyBoundaryArrival, encodeBoundaryHeader, latestBoundaryFromBranch, NATIVE_BOUNDARY_BODY_FIELD, NATIVE_BOUNDARY_HEADER, type NativeCompactionBoundary } from "../native-boundary.js";
 import { disposeSubagentSelfReg, selfRegisterForSession, type SubagentSelfRegState } from "./pi-subagent-registry.js";
 import { isModelApiUrl, nativeInterceptInstalled } from "./native-intercept.js";
 import { wirePiSubagents, piCommandsEnabled } from "./pi-subagents.js";
@@ -1249,6 +1250,32 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
     return function biliPlugin(pi: ExtensionAPI): void {
         const agent = agentName(agentOverride);
         const state: RegisterState = { retryIntervalMs: opts?.retryIntervalMs ?? RETRY_INTERVAL_MS };
+        const nativeBoundaries = new Map<string, NativeCompactionBoundary>();
+        const rememberNativeBoundary = (sid: string, boundary: NativeCompactionBoundary): void => {
+            if (sid.length === 0) return;
+            const previous = nativeBoundaries.get(sid);
+            if (previous !== undefined && classifyBoundaryArrival(previous, [], boundary) === "stale") return;
+            nativeBoundaries.set(sid, boundary);
+        };
+        const nativeBoundaryForCtx = (ctx: Ctx | undefined): NativeCompactionBoundary | undefined => {
+            if (ctx === undefined) return undefined;
+            const sid = sessionIdOf(ctx);
+            if (sid === undefined || sid.length === 0) return undefined;
+            let branch: unknown;
+            try {
+                branch = ctx.sessionManager?.getBranch?.();
+            } catch {
+                branch = undefined;
+            }
+            const fromBranch = latestBoundaryFromBranch(branch, sid);
+            if (fromBranch !== undefined) {
+                const previous = nativeBoundaries.get(sid);
+                if (previous !== undefined && classifyBoundaryArrival(previous, [], fromBranch) === "stale") return previous;
+                nativeBoundaries.set(sid, fromBranch);
+                return fromBranch;
+            }
+            return nativeBoundaries.get(sid);
+        };
         // #3066/#3516: tool-output guardrails (output cap / bash timeout /
         // repetition loop-break); knobs resolve env > file > default so the
         // documented BILI_GUARDRAIL_* / guardrails.* switches work end-to-end.
@@ -1312,9 +1339,9 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
         // replacement for the old compaction-off config injection. pi's event
         // carries `reason`: cancel only threshold + overflow so manual
         // /compact stays user-owned. omp native compaction (auto, including
-        // automatic handoff, and manual) is never cancelled: the plugin
-        // registers no OMP compaction hooks; the proxy archives unreachable
-        // blocks on session_compact (#395).
+        // automatic handoff, and manual) is never cancelled: its passes stay
+        // host-owned, report their boundary on session_compact, and bili
+        // reconciles stale folds from the boundary metadata on the next request.
         // Whether we own compression is decided at EVENT time, not load time:
         // in native mode (#519) the proxy origin lands in
         // BILLION_CONTEXT_PROXY only after the async bootstrap finishes, so a
@@ -1727,6 +1754,8 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                 if (proxyBase === undefined) return;
                 const headers = (event as unknown as { headers?: Record<string, string> }).headers;
                 if (headers === undefined || typeof headers !== "object" || Array.isArray(headers)) return;
+                const boundaryHeader = nativeBoundaryForCtx(ctx);
+                if (boundaryHeader !== undefined) headers[NATIVE_BOUNDARY_HEADER] = encodeBoundaryHeader(boundaryHeader);
                 // #1214: pi's runner AWAITS async handlers (emitBeforeProviderHeaders),
                 // so the ownership claim serializes behind tool registration instead
                 // of racing it. A one-shot (`pi -p`) dispatches exactly ONE request —
@@ -2054,7 +2083,11 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             // omp, original payload for pi) and returns undefined to leave
             // the request byte-identical when the envelope can't be stamped.
             const pck = stampPromptCacheKey(event, ctx, agent);
-            const out = stampMsgIdEnvelope(event, ctx, agent, pck) ?? pck;
+            const stamped = stampMsgIdEnvelope(event, ctx, agent, pck) ?? pck;
+            const boundaryForRequest = nativeBoundaryForCtx(ctx);
+            const out = stamped !== null && typeof stamped === "object" && !Array.isArray(stamped) && boundaryForRequest !== undefined
+                ? { ...(stamped as Record<string, unknown>), [NATIVE_BOUNDARY_BODY_FIELD]: boundaryForRequest }
+                : stamped;
             // Plugin envelope (discussions/7978): ride the same outgoing
             // body the msgid stamp chose — the server strips the field
             // unconditionally and acts on it only under its egress gate.
@@ -2065,7 +2098,11 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             if (out !== null && typeof out === "object" && !Array.isArray(out)) {
                 try {
                     const replaced = attachEnvelope(out as Record<string, unknown>, ctx);
-                    if (replaced !== undefined) return replaced;
+                    if (replaced !== undefined) {
+                        return boundaryForRequest !== undefined && replaced !== null && typeof replaced === "object" && !Array.isArray(replaced)
+                            ? { ...(replaced as Record<string, unknown>), [NATIVE_BOUNDARY_BODY_FIELD]: boundaryForRequest }
+                            : replaced;
+                    }
                 } catch {
                     // envelope is best-effort — a throw keeps the legacy path
                 }
@@ -2183,19 +2220,27 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
         // #3542: a /tree rewind resets the active loadout from the transcript —
         // re-assert ours right after the reset (see reassertLoadoutAfterTree).
         pi.on("session_tree", () => reassertLoadoutAfterTree(pi, state, agent));
-        // omp fires session_compact on in-session native compaction (sid does
-        // not rotate), so the proxy reuses stale state — notify it to archive
-        // the now-unreachable blocks (#395). Fire-and-forget: a failed
-        // notification must never break the agent's compaction.
-        pi.on("session_compact", (_event, ctx) => {
-            const proxyBase = proxyBaseForCtx(ctx);
-            if (proxyBase === undefined) return;
+        // omp/pi fire session_compact on successful in-session native
+        // compaction (sid does not rotate). Capture the boundary identity
+        // (only for a successful entry), remember it for the next request's
+        // private metadata, and notify the proxy in richer form. A failed
+        // notification never breaks compaction — the next request carries the
+        // same boundary as recovery metadata; aborted/skipped passes do not
+        // create a boundary.
+        pi.on("session_compact", (event, ctx) => {
+            const ev = event as { compactionEntry?: unknown; compaction?: unknown; aborted?: unknown; skipped?: unknown; success?: unknown } | undefined;
+            if (ev !== undefined && (ev.aborted === true || ev.skipped === true || ev.success === false)) return;
             const sid = sessionIdOf(ctx);
             if (sid === undefined || sid.length === 0) return;
+            const entry = ev?.compactionEntry ?? ev?.compaction ?? ev;
+            const boundary = boundaryFromCompactionEntry(entry, sid);
+            if (boundary !== undefined) rememberNativeBoundary(sid, boundary);
+            const proxyBase = proxyBaseForCtx(ctx);
+            if (proxyBase === undefined) return;
             fetch(`${proxyBase}/__bili/plugin/compact`, {
                 method: "POST",
                 headers: { "content-type": "application/json" },
-                body: JSON.stringify({ conversationId: sid }),
+                body: JSON.stringify(boundary !== undefined ? boundaryToNotifyPayload(sid, boundary) : { conversationId: sid }),
                 signal: AbortSignal.timeout(5000),
             }).catch(() => {});
         });

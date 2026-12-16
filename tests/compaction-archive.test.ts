@@ -78,6 +78,52 @@ test("compaction archive: shortened-history resend degrades the block into an au
     assert.ok(Array.isArray(boundary.archivedBlocks) && (boundary.archivedBlocks as string[]).includes(blockId), "archivedBlocks records the generation");
 });
 
+test("compaction archive: archived block is sticky across syncBlocks reactivation attempts", () => {
+    const { session, blockId } = sessionWithActiveBlock();
+    const core = createCore();
+    const config = defaultConfig(200000);
+    const all: CoreMessage[] = [];
+    for (let i = 0; i < 7; i++) {
+        all.push({ id: `h_distinct${i}`, role: i % 2 === 0 ? "user" : "assistant", contentType: "text", text: `message ${i} ${"x".repeat(2000)}` });
+    }
+    const activeBefore = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
+    markCompactionBoundary(session);
+    applyCompactionArchive(session, activeBefore, new Set(), noLog);
+    const block = session.state.blocks.find((b) => b.blockId === blockId);
+    assert.equal(block?.active, false, "archived block deactivated");
+    assert.equal(block?.archivedByNativeCompaction, true, "archived block is marked sticky");
+    // Even if the covered ids reappear (e.g. a stale client replay), syncBlocks
+    // inside processTurn must not reactivate the archived summary.
+    const turn = core.processTurn({ messages: all, state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
+    const after = turn.state.blocks.find((b) => b.blockId === blockId);
+    assert.equal(after?.active, false, "syncBlocks never reactivates a native-archived block");
+    assert.equal(after?.archivedByNativeCompaction, true, "archive marker survives the sync");
+});
+
+test("compaction archive: partial overlap archives stale summary and retains live originals", () => {
+    const { session, blockId } = sessionWithActiveBlock();
+    const liveIds = new Set<string>();
+    const tail: CoreMessage[] = [];
+    for (let i = 1; i < 12; i++) {
+        const id = `h_distinct${i}`;
+        liveIds.add(id);
+        tail.push({ id, role: i % 2 === 0 ? "user" : "assistant", contentType: "text", text: `message ${i} ${"x".repeat(2000)}` });
+    }
+    const activeBefore = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
+    markCompactionBoundary(session);
+    (session.metadata.compactionBoundary as Record<string, unknown>).boundary = { compactionEntryId: "cx-partial" };
+    applyCompactionArchive(session, activeBefore, liveIds, noLog);
+    const block = session.state.blocks.find((b) => b.blockId === blockId);
+    assert.equal(block?.active, false, "partially covered block is archived (stale summary never renders)");
+    assert.equal(block?.archivedByNativeCompaction, true, "partial archive is sticky");
+    const archive = preCompactionArchiveOf(session);
+    assert.match(archive[blockId]!.reason, /partial overlap/i);
+    const boundary = session.metadata.compactionBoundary as { archivedBlocks?: string[]; partiallyReplacedBlocks?: string[] };
+    assert.deepEqual(boundary.partiallyReplacedBlocks, [blockId]);
+    assert.ok(Object.keys(session.state.messageRefs.byRaw).includes("h_distinct1"), "live original overlapping the block keeps its ref");
+    assert.ok(!Object.keys(session.state.messageRefs.byRaw).includes("h_distinct0"), "replaced original ref pruned");
+});
+
 test("compaction archive: WITHOUT the boundary the block is silently deactivated (old behavior preserved)", () => {
     const { session, blockId, tail } = sessionWithActiveBlock();
     runShortenedTurn(session, tail, false);

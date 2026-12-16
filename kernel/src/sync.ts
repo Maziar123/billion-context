@@ -189,6 +189,14 @@ export function syncBlocks(
       block.active = false;
       continue;
     }
+    // Native-compaction archive: the host replaced the covered substrate and
+    // the block was archived after reconciliation. Reactivating it here would
+    // reinsert a stale summary over the compacted history; the archive is
+    // sticky until an explicit user restoration creates a new fold.
+    if (block.archivedByNativeCompaction) {
+      block.active = false;
+      continue;
+    }
     // #5765 retire: the summary is intentionally absent from the view AND the
     // folded messages are pruned — no presence signal survives by design, so
     // the stillPresent check below would deactivate the block every turn once

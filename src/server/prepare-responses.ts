@@ -26,7 +26,8 @@ import { extractResponsesWireIds } from "../identity-codex.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed, pluginLaneDegraded } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
-import { absorbAbortedTurnGrowth, applyCompactionArchive, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, type Session } from "../session.js";
+import { absorbAbortedTurnGrowth, acceptNativeCompactionBoundary, applyCompactionArchive, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, type Session } from "../session.js";
+import { takeNativeBoundaryFromRequest } from "../native-boundary.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { recordConflict } from "../conflict-watch.js";
@@ -141,6 +142,11 @@ export async function prepareResponses(
     const incomingSeqsRaw = incomingSeqsOf(parsed);
     delete (parsed as unknown as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
     delete (parsed as unknown as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
+    const incomingNativeBoundary = takeNativeBoundaryFromRequest(parsed as unknown as Record<string, unknown>, req.headers, sessionId);
+    if (incomingNativeBoundary !== undefined) {
+        const disposition = acceptNativeCompactionBoundary(session, incomingNativeBoundary, "request");
+        if (disposition === "accepted") log("info", `[${sessionId}] native compaction boundary accepted from request metadata (${incomingNativeBoundary.compactionEntryId})`);
+    }
     // #564/#2627: the ordering separators THIS turn's repair actually inserted,
     // recorded by the producer so provenance never has to be inferred from item
     // text later. Empty on the overwhelming majority of turns.
@@ -610,6 +616,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // nudge-carrying request rolls the cadence back to pre-turn (lane
         // mirror of the anthropic-lane fix).
         nudgeStampsBefore = nudgeStampsOf(session);
+        if (compactForm === undefined) applyCompactionArchive(session, activeBefore, new Set(msgs.map((m) => m.id)), log);
         const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags, contentStore: contentStoreOf(session) });
         session.state = turn.state;
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
@@ -704,9 +711,6 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
         log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, parsed.model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
-        const ordered = repairResponsesAssistantOrdering(applyReasoningDrop(stripKernelSummaries(turn.messages, turn.state), reasoningPlan, log, sessionId), originalMessages);
-        processedMessages = ordered.messages;
-        separatorSlots = ordered.slots;
         // #3477: consume the announced native-compaction boundary (pi session_compact
         // → /__bili/plugin/compact → markCompactionBoundary) exactly once, after the
         // post-compaction history was processed: archives the deactivated blocks,
@@ -716,6 +720,9 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         if (compactForm === undefined) {
             applyCompactionArchive(session, activeBefore, new Set(msgs.map((m) => m.id)), log);
         }
+        const ordered = repairResponsesAssistantOrdering(applyReasoningDrop(stripKernelSummaries(turn.messages, turn.state), reasoningPlan, log, sessionId), originalMessages);
+        processedMessages = ordered.messages;
+        separatorSlots = ordered.slots;
         reapOrphansLogged(session, msgs, log, sessionId);
         // #7398 all-lanes (ruling 7439-4): serve this turn's outbound core
         // from the egress op-log before the item rebuild — the recorded bytes
@@ -1133,11 +1140,12 @@ export function prepareResponsesCompact(
         Object.prototype.hasOwnProperty.call(parsed, MSG_SEQS_BODY_FIELD);
     delete (parsed as unknown as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
     delete (parsed as unknown as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
+    const hadNativeBoundary = takeNativeBoundaryFromRequest(parsed as unknown as Record<string, unknown>, req.headers, session.id) !== undefined;
     // A bili-forged compaction item is never for the upstream (it carries our
     // sentinel blob) — strip it on every forwarding path, same as the normal
     // /responses pipeline does.
     const cleaned = Array.isArray(parsed.input) ? stripBiliCompactionItems(parsed.input) : parsed.input;
-    const stripped = hadMsgIdFields || (Array.isArray(parsed.input) && cleaned.length !== parsed.input.length);
+    const stripped = hadMsgIdFields || hadNativeBoundary || (Array.isArray(parsed.input) && cleaned.length !== parsed.input.length);
     const forgeBody: ResponsesRequestBody = { ...parsed, input: cleaned };
     const base: Prepared = {
         body: stripped ? Buffer.from(JSON.stringify(forgeBody)) : body,

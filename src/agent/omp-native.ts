@@ -9,9 +9,10 @@
 //      are rewritten to `<proxy>/bili/<full-upstream-url>` (verified
 //      patchable under Bun — omp runs on a bundled bun);
 //   3. set BILLION_CONTEXT_PROXY so the shared plugin (pi.ts) detects the
-//      proxy through its existing env fallback — tools, /acp and the
-//      prompt_cache_key stamp reuse the launcher-mode code paths. OMP native
-//      compaction (auto and manual) stays host-owned. omp never emits
+//      proxy through its existing env fallback — tools, /acp, the
+//      prompt_cache_key stamp and native-compaction boundary delivery all
+//      reuse the launcher-mode code paths. OMP native compaction (auto,
+//      including automatic handoff, and manual) stays host-owned. omp never emits
 //      before_provider_headers, so its runtime-info report (#955) rides
 //      before_provider_request instead.
 // Posture (planNativeOmp — #886/#983 mechanism, ported to the omp lane for
@@ -32,6 +33,7 @@ import * as pfChannel from "./pf-channel.js";
 import { fetchProxyVersion, waitForProxyVersion } from "./shared.js";
 import { logHostEvent } from "./host-log.js";
 import { BILI_HOST_RECOVERY_OWNER_HEADER, BILI_HOST_RECOVERY_OWNER_OMP } from "../util.js";
+import { encodeBoundaryHeader, NATIVE_BOUNDARY_BODY_FIELD, NATIVE_BOUNDARY_HEADER, normalizeBoundary } from "../native-boundary.js";
 
 /** Decides whether the native bootstrap should run in this process. */
 export function shouldBootstrapNativeOmp(env: NodeJS.ProcessEnv): boolean {
@@ -165,7 +167,7 @@ export async function ompIncrementalBeforeSend(url: string, init: RequestInit | 
             return;
         }
         if (parsed === null || typeof parsed !== "object") return;
-        const b = parsed as { messages?: unknown; model?: unknown; system?: unknown; prompt_cache_key?: unknown };
+        const b = parsed as { messages?: unknown; model?: unknown; system?: unknown; prompt_cache_key?: unknown; [NATIVE_BOUNDARY_BODY_FIELD]?: unknown };
         if (typeof b.model !== "string" || !Array.isArray(b.messages)) { return; }
         const sid = typeof b.prompt_cache_key === "string" ? b.prompt_cache_key.trim() : "";
         if (sid.length === 0) { return; }
@@ -202,6 +204,8 @@ export async function ompIncrementalBeforeSend(url: string, init: RequestInit | 
         rememberOriginalBody(turnId, init.body);
         init.body = plan.body;
         const headers = new Headers(init.headers);
+        const boundary = normalizeBoundary(b[NATIVE_BOUNDARY_BODY_FIELD], sid);
+        if (boundary !== undefined) headers.set(NATIVE_BOUNDARY_HEADER, encodeBoundaryHeader(boundary));
         headers.set("x-bili-plugin", "omp");
         headers.set("x-bili-plugin-conversation", sid);
         headers.set(INCREMENTAL_TURN_MARKER_HEADER, "1");

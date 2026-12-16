@@ -10,7 +10,8 @@ import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { stampEgressSeqs } from "./server/egress-lane-io.js";
 import { cloneStoreForRefs } from "./store.js";
-import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
+import { acceptNativeCompactionBoundary, acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
+import { parseBoundaryPayload } from "./native-boundary.js";
 import { clientConversationHeader } from "./session-id.js";
 import { buildContextView } from "./context-view.js";
 import { ABSORB_TOOL_NAME, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_OPENAI_NO_RANGE, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL, READ_ORIGINAL_IMAGE_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RETRIEVE_TOOL_NAME, RULE_TOOL, RULE_TOOL_NAME, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, SEARCH_CONTEXT_TOOL_NAME, absorbToolsFor, blockOpsTools, retrieveToolsFor, withAcpNotes, withAcpNotesOpenAI } from "./compress-tool.js";
@@ -1078,10 +1079,12 @@ export function handlePluginRegister(payload: string, res: import("node:http").S
     res.end(JSON.stringify({ ok: true, conversationId, agent }));
 }
 
-export function handlePluginCompact(payload: string, res: import("node:http").ServerResponse): void {
-    let parsed: { conversationId?: unknown };
+export async function handlePluginCompact(payload: string, res: import("node:http").ServerResponse): Promise<void> {
+    let parsed: Record<string, unknown>;
     try {
-        parsed = JSON.parse(payload) as { conversationId?: unknown };
+        const value = JSON.parse(payload) as unknown;
+        if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error("not an object");
+        parsed = value as Record<string, unknown>;
     } catch {
         res.writeHead(400, { "content-type": "application/json" });
         res.end(JSON.stringify({ ok: false, error: "invalid JSON body" }));
@@ -1093,6 +1096,7 @@ export function handlePluginCompact(payload: string, res: import("node:http").Se
         res.end(JSON.stringify({ ok: false, error: "conversationId is required" }));
         return;
     }
+    const boundary = parseBoundaryPayload(parsed, conversationId);
     const { session, entry } = resolveConversation(conversationId);
     // #760: the verbatim-id fallback above can resolve a session with NO map
     // entry (first call), so only the session itself gates execution.
@@ -1106,9 +1110,22 @@ export function handlePluginCompact(payload: string, res: import("node:http").Se
         }));
         return;
     }
-    markCompactionBoundary(session);
-    if (entry) entry.lastSeen = Date.now();
-    res.end(JSON.stringify({ ok: true, conversationId }));
+    let disposition: "accepted" | "duplicate" | "stale" | undefined;
+    await withSessionLock(session, () => {
+        if (boundary !== undefined) disposition = acceptNativeCompactionBoundary(session, boundary, "notify");
+        else markCompactionBoundary(session);
+        if (entry) entry.lastSeen = Date.now();
+    });
+    res.end(JSON.stringify({
+        ok: true,
+        conversationId,
+        ...(boundary !== undefined ? {
+            boundaryId: boundary.compactionEntryId,
+            status: disposition,
+            duplicate: disposition === "duplicate",
+            stale: disposition === "stale",
+        } : {}),
+    }));
 }
 
 // #2322: the host named the conversation (pi /name) — remember it as the

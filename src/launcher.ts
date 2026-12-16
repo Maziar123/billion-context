@@ -7312,10 +7312,11 @@ export async function runLaunch(params: RunLaunchParams, deps: LauncherDeps = {}
         // #535 phase 3: file-free — omp is pi-based and runs on its REAL home
         // (no overlay, no PI_CODING_AGENT_DIR redirect). Provider baseUrls are
         // overridden at extension load from the env manifest (omp's fork keeps
-        // pi's registerProvider). OMP native compaction, auto (including
-        // automatic handoff) and manual, stays host-owned: the extension
-        // registers no cancellation hooks; the proxy archives unreachable
-        // blocks on session_compact. https upstreams ride cert-MITM like pi.
+        // pi's registerProvider). omp's native compaction (auto, including
+        // automatic handoff, and manual) stays host-owned: the extension
+        // registers no cancellation hooks; session_compact reports its boundary
+        // to the proxy and the next request carries the boundary metadata so
+        // stale folds are reconciled. https upstreams ride cert-MITM like pi.
         env = buildPiEnv(origin, ca, stripInheritedProxy(process.env), routes.httpRewrites, [], extMitmHosts, extNonHttpProviders);
         delete env.PI_CODING_AGENT_DIR;
         // #2583 completion: omp's Cowork transport (anthropic OAuth lane)

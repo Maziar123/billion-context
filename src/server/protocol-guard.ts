@@ -81,6 +81,7 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     "x-openai-internal-codex-responses-lite",
     "thread-id",
     "x-bili-ws-lane",
+    "x-bili-native-boundary", // private plugin → proxy native-compaction boundary carrier (src/native-boundary.ts)
     // --- codex / OpenAI-compatible client wire headers ---
     // The real codex CLI stamps these on every request it makes to an
     // OpenAI-compatible endpoint (the bili proxy rides that wire on the pi

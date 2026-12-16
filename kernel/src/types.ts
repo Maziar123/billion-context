@@ -101,6 +101,13 @@ export interface CompressionBlock {
    *  acp_restore clears the flag. Optional: old persisted states lack the
    *  field, which reads as false (never retired). */
   retired?: boolean;
+  /** Native-compaction archive: the host replaced all or part of this block's
+   *  covered raw messages with its own compaction summary. The block is
+   *  inactive, its summary must never render over surviving live messages,
+   *  and syncBlocks must never reactivate it automatically. Block contents
+   *  stay retained for recovery/audit. Optional: old persisted states lack
+   *  the field. */
+  archivedByNativeCompaction?: boolean;
   /** #5765 rewrite: the summary text immediately before the last acp_rewrite,
    *  kept one step deep so a rewrite is roll-backable without re-compressing.
    *  A further rewrite overwrites this slot (only the immediate predecessor

@@ -1047,7 +1047,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     if (req.method === "POST" && req.url === "/__bili/plugin/compact") {
         try {
             const body = await readBody(req);
-            handlePluginCompact(body.toString("utf8"), res);
+            await handlePluginCompact(body.toString("utf8"), res);
             return;
         } catch (err) {
             res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });

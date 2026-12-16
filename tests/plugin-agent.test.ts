@@ -87,6 +87,7 @@ type FakeProxy = {
     toolCalls: Array<{ conversationId: string; tool: string; args: unknown; nativeCaller?: boolean; toolCallId?: string }>;
     registers: Array<{ conversationId: string; agent: string; identity: boolean; parentConversationId?: string }>;
     runtimeInfos: Array<Record<string, unknown>>;
+    compacts: Array<Record<string, unknown>>;
     close(): Promise<void>;
 };
 
@@ -94,6 +95,7 @@ async function startFakeProxy(opts: { failRegister?: number; statusOk?: boolean;
     const toolCalls: FakeProxy["toolCalls"] = [];
     const registers: FakeProxy["registers"] = [];
     const runtimeInfos: FakeProxy["runtimeInfos"] = [];
+    const compacts: FakeProxy["compacts"] = [];
     const server = http.createServer((req, res) => {
         const url = req.url ?? "";
         if (url === "/__bili/plugin/manifest") {
@@ -149,6 +151,17 @@ async function startFakeProxy(opts: { failRegister?: number; statusOk?: boolean;
             });
             return;
         }
+        if (url === "/__bili/plugin/compact" && req.method === "POST") {
+            let body = "";
+            req.on("data", (c) => (body += c));
+            req.on("end", () => {
+                const data = JSON.parse(body) as Record<string, unknown>;
+                compacts.push(data);
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: true, conversationId: data.conversationId, status: "accepted" }));
+            });
+            return;
+        }
         if (url.startsWith("/__bili/plugin/status")) {
             if (opts.statusOk === false) {
                 res.writeHead(404, { "content-type": "application/json" });
@@ -168,7 +181,7 @@ async function startFakeProxy(opts: { failRegister?: number; statusOk?: boolean;
     // Idempotent close: respawn tests kill the "old" proxy mid-test and the
     // finally block closes it again.
     let closed = false;
-    return { origin, toolCalls, registers, runtimeInfos, close: () => {
+    return { origin, toolCalls, registers, runtimeInfos, compacts, close: () => {
         if (closed) return Promise.resolve();
         closed = true;
         return new Promise<void>((resolve) => server.close(() => resolve()));
@@ -390,6 +403,99 @@ test("#535/#851: pi cancels only auto compaction; omp leaves native compaction h
     } finally {
         if (prevProxy === undefined) delete process.env.BILLION_CONTEXT_PROXY;
         else process.env.BILLION_CONTEXT_PROXY = prevProxy;
+    }
+});
+
+test("omp native compaction: successful session_compact posts boundary identity; aborted does not; next request carries or recovers it", async () => {
+    const proxy = await startFakeProxy();
+    try {
+        await withEnv({ BILLION_CONTEXT_PROXY: proxy.origin }, async () => {
+            const pi = makeFakePi();
+            createBiliPlugin("omp")(pi as never);
+            const branch: unknown[] = [];
+            const ctx = {
+                ...fakeCtx(proxy, "sess-omp-boundary"),
+                sessionManager: { getSessionId: () => "sess-omp-boundary", getBranch: () => branch },
+            };
+            const compact = pi.events.get("session_compact");
+            assert.ok(compact, "session_compact handler registered");
+            compact({
+                compactionEntry: {
+                    id: "cx-1",
+                    previousBoundaryId: null,
+                    firstKeptEntryId: "e9",
+                    method: "threshold",
+                    tokensBefore: 12000,
+                    tokensAfter: 3000,
+                    generation: 2,
+                },
+            }, ctx);
+            await flush();
+            assert.equal(proxy.compacts.length, 1, "successful compaction POSTs the richer boundary payload");
+            assert.deepEqual(proxy.compacts[0], {
+                conversationId: "sess-omp-boundary",
+                sessionId: "sess-omp-boundary",
+                compactionEntryId: "cx-1",
+                previousBoundaryId: null,
+                firstKeptEntryId: "e9",
+                method: "threshold",
+                tokensBefore: 12000,
+                tokensAfter: 3000,
+                generation: 2,
+            });
+
+            compact({ aborted: true, compactionEntry: { id: "cx-aborted", method: "threshold" } }, ctx);
+            compact({ skipped: true, compactionEntry: { id: "cx-skipped", method: "overflow" } }, ctx);
+            await flush();
+            assert.equal(proxy.compacts.length, 1, "aborted/skipped compaction never creates or posts a boundary");
+
+            const payload = await pi.events.get("before_provider_request")!(
+                { payload: { messages: [{ role: "user", content: "hi" }] } },
+                ctx,
+            ) as Record<string, unknown>;
+            const attached = payload.biliNativeBoundary as Record<string, unknown> | undefined;
+            assert.equal(attached?.compactionEntryId, "cx-1", "next request attaches the captured boundary privately");
+            assert.equal(attached?.firstKeptEntryId, "e9");
+
+            // Cold recovery: a fresh plugin instance has no in-memory event,
+            // but the host branch's latest compaction entry supplies it.
+            const pi2 = makeFakePi();
+            createBiliPlugin("omp")(pi2 as never);
+            const ctx2 = {
+                ...fakeCtx(proxy, "sess-omp-recover"),
+                sessionManager: {
+                    getSessionId: () => "sess-omp-recover",
+                    getBranch: () => [
+                        { type: "message", id: "e1" },
+                        { type: "compaction", id: "cx-branch", firstKeptEntryId: "e3", method: "manual", tokensBefore: 9000, tokensAfter: 2000 },
+                        { type: "message", id: "e3" },
+                    ],
+                },
+            };
+            const payload2 = await pi2.events.get("before_provider_request")!(
+                { payload: { messages: [{ role: "user", content: "hi" }] } },
+                ctx2,
+            ) as Record<string, unknown>;
+            const recovered = payload2.biliNativeBoundary as Record<string, unknown> | undefined;
+            assert.equal(recovered?.compactionEntryId, "cx-branch", "branch recovery supplies the boundary without an in-memory notification");
+            assert.equal(recovered?.sessionId, "sess-omp-recover");
+            assert.equal(recovered?.firstKeptEntryId, "e3");
+
+            // pi also stamps the boundary header on before_provider_headers.
+            const pi3 = makeFakePi();
+            createBiliPlugin("pi")(pi3 as never);
+            const headers: Record<string, string> = {};
+            await pi3.events.get("before_provider_headers")!({ headers }, {
+                ...fakeCtx(proxy, "sess-pi-boundary"),
+                sessionManager: {
+                    getSessionId: () => "sess-pi-boundary",
+                    getBranch: () => [{ type: "compaction", id: "cx-pi", firstKeptEntryId: "e4", method: "manual" }],
+                },
+            });
+            assert.ok(typeof headers["x-bili-native-boundary"] === "string" && headers["x-bili-native-boundary"]!.length > 0, "pi stamps the private boundary header");
+        });
+    } finally {
+        await proxy.close();
     }
 });
 

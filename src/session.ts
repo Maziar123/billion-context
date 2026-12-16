@@ -14,6 +14,7 @@ import type { InboundSlot, SeamSlot } from "./cache-ledger.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import type { FoldReconcileResult } from "./fold-reconcile.js";
 import type { UnpromptedGateState } from "./unprompted-gate.js";
+import { classifyBoundaryArrival, normalizeBoundary, type BoundaryDisposition, type NativeCompactionBoundary } from "./native-boundary.js";
 
 export type BlockView = { text: string; count: number };
 
@@ -1962,16 +1963,61 @@ export function reconcileNativeCompactionBoundary(session: Session): boolean {
     return true;
 }
 
+/** Persist an identified native-compaction boundary (idempotent). Returns
+ *  whether the boundary was accepted, a duplicate of the active record, or
+ *  stale relative to the active record. */
+export function acceptNativeCompactionBoundary(
+    session: Session,
+    boundary: NativeCompactionBoundary,
+    source: "notify" | "request",
+): BoundaryDisposition {
+    const existing = session.metadata.compactionBoundary;
+    const record = existing !== null && typeof existing === "object" && !Array.isArray(existing)
+        ? existing as Record<string, unknown>
+        : undefined;
+    const current = normalizeBoundary(record?.boundary, session.id);
+    const seenIds = Array.isArray(record?.seenBoundaryIds)
+        ? (record!.seenBoundaryIds as unknown[]).filter((id): id is string => typeof id === "string")
+        : [];
+    const disposition = classifyBoundaryArrival(current, seenIds, boundary);
+    if (disposition !== "accepted") return disposition;
+    const seenList = [...seenIds.filter((id) => id !== boundary.compactionEntryId), boundary.compactionEntryId];
+    if (seenList.length > 64) seenList.splice(0, seenList.length - 64);
+    const seen = seenList;
+    const next: Record<string, unknown> = {
+        ...(record ?? {}),
+        at: Date.now(),
+        pending: true,
+        boundary,
+        seenBoundaryIds: seen,
+        boundarySource: source,
+        acceptedAt: Date.now(),
+    };
+    delete next.archivedAt;
+    delete next.archivedBlocks;
+    delete next.partiallyReplacedBlocks;
+    delete next.retainedBlocks;
+    session.metadata.compactionBoundary = next;
+    markDirty(session);
+    return disposition;
+}
+
 /** Mark a client-side native compaction (omp /compact on the anthropic wire).
  *  The sid does NOT rotate on in-session compaction, so the per-sid registry
  *  reuses the same key with stale state. Consumed by the NEXT processTurn via
  *  applyCompactionArchive (#395). Distinct from nativeCompactionBoundary
  *  (Responses/codex, which rebases by resetting state). */
 export function markCompactionBoundary(session: Session): void {
-    session.metadata.compactionBoundary = {
-        at: Date.now(),
-        pending: true,
-    };
+    const existing = session.metadata.compactionBoundary;
+    const record = existing !== null && typeof existing === "object" && !Array.isArray(existing)
+        ? existing as Record<string, unknown>
+        : {};
+    const next: Record<string, unknown> = { ...record, at: Date.now(), pending: true };
+    delete next.archivedAt;
+    delete next.archivedBlocks;
+    delete next.partiallyReplacedBlocks;
+    delete next.retainedBlocks;
+    session.metadata.compactionBoundary = next;
     markDirty(session);
 }
 
@@ -2019,16 +2065,44 @@ export function applyCompactionArchive(
     if (!boundary || typeof boundary !== "object" || !(boundary as Record<string, unknown>).pending) {
         return;
     }
+    const archive = readPreCompactionArchive(session);
+    const at = Date.now();
+    const archived: string[] = [];
+    const partial: string[] = [];
+    const retained: string[] = [];
+    const identifiedBoundary = typeof (boundary as { boundary?: unknown }).boundary === "object" && (boundary as { boundary?: unknown }).boundary !== null;
     const activeAfter = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
-    const deactivated = [...activeBefore].filter((id) => !activeAfter.has(id));
-    if (deactivated.length > 0) {
-        const archive = readPreCompactionArchive(session);
-        const at = Date.now();
-        for (const id of deactivated) {
-            archive[id] = { at, reason: "content replaced by client native compaction summary" };
+    const deactivated = new Set([...activeBefore].filter((id) => !activeAfter.has(id)));
+    for (const block of session.state.blocks) {
+        if (block.archivedByNativeCompaction === true) continue;
+        if (!block.active && !activeBefore.has(block.blockId)) continue;
+        const ids = block.effectiveMessageIds ?? [];
+        if (ids.length === 0) continue;
+        let liveCount = 0;
+        for (const id of ids) if (liveRawIds.has(id)) liveCount++;
+        const isPartial = liveCount > 0;
+        const missing = liveCount < ids.length;
+        const kernelDeactivated = deactivated.has(block.blockId);
+        if (!missing && !kernelDeactivated) {
+            retained.push(block.blockId);
+            continue;
         }
-        session.metadata.preCompactionArchive = archive;
+        if (isPartial && !identifiedBoundary && !kernelDeactivated) {
+            retained.push(block.blockId);
+            continue;
+        }
+        block.active = false;
+        block.archivedByNativeCompaction = true;
+        archive[block.blockId] = {
+            at,
+            reason: isPartial
+                ? "partial overlap with client native compaction summary; stale summary archived and live originals retained"
+                : "content replaced by client native compaction summary",
+        };
+        archived.push(block.blockId);
+        if (isPartial) partial.push(block.blockId);
     }
+    if (archived.length > 0) session.metadata.preCompactionArchive = archive;
 
     const { byRaw, byRef } = session.state.messageRefs;
     // #4131: name what the prune costs — ref(s) about to be dropped that still
@@ -2045,10 +2119,12 @@ export function applyCompactionArchive(
         ...(boundary as Record<string, unknown>),
         pending: false,
         archivedAt: Date.now(),
-        archivedBlocks: deactivated,
+        archivedBlocks: archived,
+        ...(partial.length > 0 ? { partiallyReplacedBlocks: partial } : {}),
+        ...(retained.length > 0 ? { retainedBlocks: retained } : {}),
     };
     markDirty(session);
-    log("info", `[${session.id}] native compaction boundary: archived ${deactivated.length} pre-compaction block(s)${deactivated.length > 0 ? ` (${deactivated.join(", ")})` : ""}; pruned ref maps to ${liveRawIds.size} live raw id(s)${coverageNote}`);
+    log("info", `[${session.id}] native compaction boundary: archived ${archived.length} pre-compaction block(s)${archived.length > 0 ? ` (${archived.join(", ")})` : ""}; pruned ref maps to ${liveRawIds.size} live raw id(s)${coverageNote}`);
 }
 
 /** Prune the ref maps to `liveRawIds` in place (same maps, not new objects:
