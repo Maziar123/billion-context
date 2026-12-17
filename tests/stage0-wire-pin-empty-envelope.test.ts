@@ -13,6 +13,11 @@ import assert from "node:assert/strict";
 import { runStage0 } from "../src/snapshot/stage0.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 
+// #8804: the host-msgid pin (and its wire-form validator) is the egress-off
+// path — with the egress plane ON row identity is the server-issued rid.
+// This repro pins the legacy pin seam, so force the plane off.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 const core = (id: string, wireIndex: number, extra: Partial<BiliMessage> = {}): BiliMessage =>
     ({ id, role: "user", contentType: "text", text: `t-${id}`, wireIndex, ...extra }) as BiliMessage;
 

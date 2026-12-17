@@ -291,12 +291,11 @@ test("D: the incremental tail pin maps at wire-element granularity (split cores 
             ["u0", "a1", "a1#p1", "u2", "u2#p1"],
             "prefix raw (siblings included), new element leader u2 + derived sibling u2#p1",
         );
-        // #B2: the egress pin NEVER degrades to null — an unknown anchor
-        // triggers REANCHOR_NOW (the client's list is applied as the new
-        // increment; the #7851 occurrence-aware diff rebuilds the ledger under
-        // the host ids on the next record). It never returns null.
+        // #8804 removed the egress-plane pin branch: the remaining legacy
+        // incremental pin still degrades to the full signal (null) on an
+        // unknown anchor instead of reanchoring on the client's list.
         const pinBad = tryIncrementalPin(sid, "openai", nextTurn(), ["WRONG", "u2"], (m) => log.push(String(m)));
-        assert.ok(Array.isArray(pinBad) && pinBad.length === 5, "an unknown anchor never returns null (reanchor-now); it still pins the full view");
+        assert.equal(pinBad, null, "an unknown anchor degrades to the full signal");
         // 1:1 sessions keep the legacy per-core mapping (fresh 1:1 ledger)
         const sid2 = "c6-pins-1to1";
         recordEgressTurn({ store: store.egressOpLogStore()!, sessionId: sid2, prev: undefined, conversation: [bm("u0", { wireIndex: 0 }), asst("a1", "t", "text", 1)], systemText: "sys", nowMs: 1_000_000 });
@@ -320,16 +319,10 @@ test("D: the incremental tail pin maps at wire-element granularity (split cores 
             bm("u2-0", { role: "tool", originalRole: "tool", wireIndex: 3, contentType: "tool-result", toolName: "t", toolResultText: "ok" }),
             bm("u2-1", { wireIndex: 3 }),
         ], ["a1", "u2"], (m) => log.push(String(m)));
-        // #B2: a stale anchor no longer degrades to null. The grown prefix
-        // still maps via the ledger (server authority) and only the unlisted
-        // new element is content-derived (self-heals next turn) — never a
-        // permanent h_.
-        assert.ok(Array.isArray(stale) && stale.length === 6, "a stale anchor never returns null (best-effort, self-healing)");
-        assert.deepEqual(
-            (stale as BiliMessage[]).map((m) => m.id).slice(0, 4),
-            ["u0", "a1", "a1#p1", "z1"],
-            "the grown prefix (incl. z1) still maps via the ledger despite the stale anchor",
-        );
+        // A stale anchor drifts from the ledger's overlap position → the
+        // legacy pin degrades to the full signal (the egress plane no longer
+        // pins at all; it stamps server-issued rids on the serve path).
+        assert.equal(stale, null, "a stale anchor degrades to the full signal");
         // and the FRESH anchor for the same turn pins again
         const fresh = tryIncrementalPin(sid, "openai", [
             bm("u0", { wireIndex: 0 }),
@@ -350,7 +343,7 @@ test("D: the incremental tail pin maps at wire-element granularity (split cores 
     }
 });
 
-test("E: post-fold full-list resend anchors (no permanent h_, no 'reanchor next turn')", async () => {
+test("E: post-fold full-list resend longer than the view degrades to the full signal (legacy pin; egress stamps rids)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "c6-seq-"));
     const store = openStore(dir);
     const log: string[] = [];
@@ -386,13 +379,17 @@ test("E: post-fold full-list resend anchors (no permanent h_, no 'reanchor next 
             bm("u2", { wireIndex: 4 }),
         ];
         const pin = tryIncrementalPin(sid, "openai", resend, ["u0", "a0", "csum", "a1", "u2", "cextra"], (m) => log.push(String(m)));
-        assert.ok(Array.isArray(pin), "the post-fold full-list resend ANCHORS (pre-fix: 'incremental list longer than the view' → null → h_ forever)");
-        const ids = (pin as BiliMessage[]).map((m) => m.id);
-        assert.equal(ids[0], "u0", "matched prefix keeps the ledger's host id (no h_)");
-        assert.equal(ids[1], "a0", "matched prefix keeps the ledger's host id (no h_)");
-        assert.ok(!ids[2]!.startsWith("h_"), "the fold-summary view element stays content-derived, never a host id");
-        assert.equal(ids[3], "a1", "matched prefix ACROSS the fold keeps the ledger's host id (no h_)");
-        assert.equal(ids[4], "u2", "the fresh increment takes the client's id (pre-fix: h_ + 'reanchor next turn' — the permanent-degradation loop)");
+        assert.equal(pin, null, "a list longer than the view degrades to the full signal (legacy path; egress serves server-issued rids)");
+        // The remaining legacy pin still anchors an exact full-list resend
+        // (no surplus id): the overlap matches row by row.
+        const exact = tryIncrementalPin(sid, "openai", resend, ["u0", "a0", "acp_summary_mid", "a1", "u2"], (m) => log.push(String(m)));
+        assert.ok(Array.isArray(exact), "an exact full-list resend anchors on the legacy path");
+        const ids = (exact as BiliMessage[]).map((m) => m.id);
+        assert.equal(ids[0], "u0", "matched prefix keeps the ledger's host id");
+        assert.equal(ids[1], "a0", "matched prefix keeps the ledger's host id");
+        assert.equal(ids[2], "acp_summary_mid", "the folded slot keeps the ledger's server summary id");
+        assert.equal(ids[3], "a1", "matched prefix across the fold keeps the ledger's host id");
+        assert.equal(ids[4], "u2", "the fresh increment takes the client's id");
     } finally {
         closeStore(store, dir, null);
     }

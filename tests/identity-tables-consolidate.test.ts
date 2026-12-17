@@ -384,6 +384,10 @@ test("S4 (review L3): an egress-on (conversation-bound) session DEGRADES on an R
     // uses a MALFORMED tail (a duplicate entry) to reach the R3-fault branch.
     const prevFlag = process.env.BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY;
     process.env.BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY = "1"; // rollout on
+    // #8804: the R3 pin/fault path only runs when the egress plane is OFF —
+    // force it off so this test exercises the convBound degrade vs R3 throw.
+    const prevPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const mk = (id: string): BiliMessage => ({ id, role: "user", content: [{ type: "text", text: id }] } as unknown as BiliMessage);
     const msgs = [mk("a"), mk("b"), mk("c")]; // N = 3 messages
     const base = { lane: "openai", incomingSeqs: null, log: () => {} } as const;
@@ -406,6 +410,8 @@ test("S4 (review L3): an egress-on (conversation-bound) session DEGRADES on an R
         );
     } finally {
         _resetStoreForTest();
+        if (prevPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevPlane;
         if (prevFlag === undefined) delete process.env.BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY;
         else process.env.BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY = prevFlag;
     }

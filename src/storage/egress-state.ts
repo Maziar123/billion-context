@@ -506,6 +506,33 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
  * rid the D+I takes is the message's number from then on (the old rid stays
  * retired — never re-issued).
  */
+/** #8774: the leading acp citation tag a message's text may carry — the rid
+ *  tag stampEgressCitations mints from the row's server-issued rid (#8759),
+ *  or a kernel-assigned ref (refs.ts). Written with \x3c/\x3e escapes per the
+ *  repo rule (XML tags never appear literally in source). */
+export const LEADING_ACP_TAG_RE = /^\x3cacp\b[^>]*>([^\x3c]*)\x3c\/acp\x3e/;
+
+/** Strip the leading citation tag + its newline so a server-rendered row and
+ *  a client's raw resend of the same message compare equal. */
+export function stripLeadingAcpTag(text: string): string {
+    return text.replace(LEADING_ACP_TAG_RE, "").replace(/^\r?\n/, "");
+}
+
+/** Parse the core id and text out of a view row's bytes (best-effort). */
+function egressRowCoreInfo(row: EgressViewRow): { id?: string; text?: string } {
+    try {
+        const value: unknown = JSON.parse(row.bytes);
+        if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+        const obj = value as Record<string, unknown>;
+        return {
+            ...(typeof obj["id"] === "string" ? { id: obj["id"] } : {}),
+            ...(typeof obj["text"] === "string" ? { text: obj["text"] } : {}),
+        };
+    } catch {
+        return {};
+    }
+}
+
 /**
  * #8351: STRUCTURAL row-identity key for the egress ledger. The positional
  * key (msgid, partNum) shifts every following part's ordinal when a volatile
@@ -534,6 +561,7 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
  * write time. diffEgressView's structural passes all share exactly one identity
  * definition through it.
  */
+
 export function egressStructKeys(rows: EgressViewRow[]): string[] {
     const rowsByElement = new Map<string, EgressViewRow[]>();
     for (const row of rows) {
@@ -562,12 +590,18 @@ export function egressStructKeys(rows: EgressViewRow[]): string[] {
         // with the client's tool result (role=tool), which the diff would then
         // pair as one message and corrupt. role splits the family; the
         // toolCallId still ties result to call.
-        if (toolCallId !== null) return `${row.msgid}\u0000${row.role === "tool" ? "tool-result" : "tool-call"}\u0000tc:${toolCallId}`;
+        // #8781: under server-issued row identity every conversation row
+        // demotes to msgid "" — the structural key must still separate the
+        // req/res direction and role families, or a captured assistant reply
+        // pairs with the client's next assistant message and silently
+        // overwrites it (the capture orphan's U wins the spine).
+        const direction = row.direction ?? "req";
+        if (toolCallId !== null) return `${row.msgid}\u0000${direction}\u0000${row.role === "tool" ? "tool-result" : "tool-call"}\u0000tc:${toolCallId}`;
         const shape = shapeByElement.get(row.msgid) ?? "single";
         const contentType = typeof parsed?.["contentType"] === "string" && parsed["contentType"].length > 0
             ? parsed["contentType"]
             : row.type === "text" ? "text" : row.type;
-        return `${row.msgid}\u0000${shape}\u0000ct:${contentType}`;
+        return `${row.msgid}\u0000${direction}\u0000${shape}\u0000ct:${contentType}`;
     });
 }
 
@@ -619,6 +653,8 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     // egress-lane-io.ts uses the same identity definition before the diff.
     const prevKeys = egressStructKeys(prev);
     const nextKeys = egressStructKeys(next);
+    const prevInfo = prev.map(egressRowCoreInfo);
+    const nextInfo = next.map(egressRowCoreInfo);
     const prevOcc = new Map<string, number[]>();
     prev.forEach((r, i) => {
         const k = prevKeys[i];
@@ -778,12 +814,41 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
             const r = next[j];
             const occs = prevOcc.get(nextKeys[j]);
             if (!occs) continue;
+            const claimed = (i: number): boolean => consumed.has(i) || unmatchedBytes.has(prev[i].bytes);
             let match = -1;
-            for (const i of occs) {
-                if (consumed.has(i)) continue;
-                if (unmatchedBytes.has(prev[i].bytes)) continue; // claimed by a stable/moved row
-                match = i;
-                break;
+            // Same-slot edit: a drifted resend in place stays the frozen row
+            // (no-U ruling), never a fresh tail stealing an older occurrence.
+            // A server-issued r<rid> row never pairs with a fresh h_/r row by
+            // slot alone: content identity is the only bridge.
+            const prevIdAtSlot = j < prevInfo.length ? prevInfo[j]!.id : undefined;
+            const nextId = nextInfo[j]!.id;
+            const demotedMismatch = prevIdAtSlot !== undefined && EGRESS_R_ROOT_RE.test(prevIdAtSlot)
+                && nextId !== undefined && (EGRESS_H_ROOT_RE.test(nextId) || EGRESS_R_ROOT_RE.test(nextId));
+            if (j < prev.length && !demotedMismatch && prevKeys[j] === nextKeys[j] && !claimed(j)) match = j;
+            // Raw client resend vs server-rendered bytes: compare after the
+            // leading citation tag is stripped.
+            if (match === -1 && nextInfo[j]!.text !== undefined) {
+                const nextText = stripLeadingAcpTag(nextInfo[j]!.text!);
+                for (const i of occs) {
+                    if (claimed(i)) continue;
+                    const prevText = prevInfo[i]!.text;
+                    if (prevText !== undefined && stripLeadingAcpTag(prevText) === nextText) {
+                        match = i;
+                        break;
+                    }
+                }
+            }
+            // Explicit identity or toolCallId pairing may cross slots.
+            if (match === -1) {
+                const toolKey = nextKeys[j]!.includes("\u0000tc:");
+                for (const i of occs) {
+                    if (claimed(i)) continue;
+                    const sameId = nextId !== undefined && prevInfo[i]!.id === nextId;
+                    if (sameId || toolKey) {
+                        match = i;
+                        break;
+                    }
+                }
             }
             if (match !== -1) {
                 spinePrev.set(j, match);

@@ -1620,20 +1620,13 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
     // (handoff-response save()). The client's conversation is the host-msgid
     // rows plus tool continuations; only the trailing un-echoed capture row
     // stays out of the fork identity source.
-    const conversation = view.filter((r) => {
-        if (r.msgid !== "") return true;
-        try {
-            const m = JSON.parse(r.bytes) as { contentType?: string; role?: string; tool_calls?: unknown[] };
-            return (
-                m.contentType === "tool-call" ||
-                m.contentType === "tool-result" ||
-                m.role === "tool" ||
-                (Array.isArray(m.tool_calls) && m.tool_calls.length > 0)
-            );
-        } catch {
-            return false; // not core JSON — not a tool continuation either
-        }
-    });
+    // #8774/#8781: row direction is the stored source bit, not the msgid ""
+    // sentinel — under server-issued row identity every conversation row is
+    // msgid "", so shape-sniffing dropped the whole history. Keep request
+    // rows (the client conversation, including tool continuations); drop the
+    // system row and the capture-time response rows that never reached the
+    // kernel (they have no ref and would 409 the snapshot).
+    const conversation = view.filter((r) => r.type !== "system" && r.direction !== "res");
     return conversation.length > 0 ? rebuildCoreFromLog(conversation) : null;
 }
 

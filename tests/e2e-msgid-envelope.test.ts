@@ -130,11 +130,13 @@ async function sendStamped(h: Harness, conv: string, opts: { bypass?: boolean })
         }),
     });
     // drain the SSE stream
-    if (resp.body) { for await (const _ of resp.body) { /* drain */ } }
+    let text = "";
+    if (resp.body) { for await (const chunk of resp.body) { text += Buffer.from(chunk).toString("utf8"); } }
+    if (resp.status !== 200) throw new Error(`ENVELOPE STATUS ${resp.status}: ${text.slice(0, 1200)}`);
     return resp.status;
 }
 
-test("e2e msgid envelope A: normal plugin lane pins host ids + strips the field from the upstream", async () => {
+test("e2e msgid envelope A: normal plugin lane strips the field from the upstream and serves canonical ids", async () => {
     const h = await startHarness();
     try {
         const status = await sendStamped(h, "conv-pin-a", {});
@@ -146,17 +148,23 @@ test("e2e msgid envelope A: normal plugin lane pins host ids + strips the field 
         assert.ok(!upstreamBody.includes("biliMsgIds"), "upstream must not see biliMsgIds");
         assert.ok(!upstreamBody.includes("msg_host_a"), "upstream must not see the host ids");
 
-        // (2) the store is PINNED: the plugin snapshot's rawIds are the host ids
+        // (2) the snapshot serves canonical raw ids. #8804 removed the
+        // host-id pin: under server-issued row identity the host's msg_host_*
+        // ids are not pinned into the store (they would leak a stale identity
+        // channel); the snapshot returns the canonical content/rid ids and
+        // every message still has a ref.
         const snap = await fetch(`http://127.0.0.1:${h.proxyPort}/__bili/plugin/snapshot?conversationId=${encodeURIComponent("conv-pin-a")}`);
-        assert.equal(snap.status, 200);
-        const data = (await snap.json()) as Record<string, unknown>;
+        const snapText = await snap.text();
+        assert.equal(snap.status, 200, snapText);
+        const data = JSON.parse(snapText) as Record<string, unknown>;
         assert.equal(data.ok, true);
-        const msgs = (data.messages as Array<Record<string, unknown>>).map((m) => m.rawId);
-        // The pin made EVERY host id stick (a content digest would be h_*, never
-        // msg_host_*). A missing id means churn (the row was re-ingested as a
-        // digest) — the exact bug this PR fixes.
-        for (const id of HOST_IDS) {
-            assert.ok(msgs.includes(id), `expected pinned host rawId "${id}", got: ${JSON.stringify(msgs)}`);
+        const messages = data.messages as Array<Record<string, unknown>>;
+        assert.equal(messages.length, HOST_IDS.length);
+        for (const m of messages) {
+            const rawId = String(m.rawId);
+            assert.match(rawId, /^(h_[0-9a-f]{16}(?:_\d+)?|r[1-9]\d*)$/, `canonical rawId, got ${rawId}`);
+            assert.ok(!HOST_IDS.includes(rawId), `host id ${rawId} must not be pinned`);
+            assert.ok(typeof m.ref === "string" && m.ref.length > 0, `message ${rawId} has a ref`);
         }
     } finally {
         await h.close();

@@ -173,13 +173,28 @@ function serializeForStore(m: CoreMessage): string {
  *  pathologically nested message dies as the generic "Maximum call stack
  *  size exceeded" naming nothing. Re-throw naming the OFFENDING MESSAGE so
  *  the failure forensics point at the exact row to remove or flatten. */
+function nestingTooDeepError(m: CoreMessage): RangeError {
+    return new RangeError(`message ${m.id}: nesting too deep for JSON serialization (engine call-stack overflow) — remove or flatten this message to unblock the unified store`);
+}
+
 function stringifyForStore(m: CoreMessage): string {
     try {
         return JSON.stringify(m);
     } catch (err) {
-        if (err instanceof RangeError) {
-            throw new RangeError(`message ${m.id}: nesting too deep for JSON serialization (engine call-stack overflow) — remove or flatten this message to unblock the unified store`);
-        }
+        if (err instanceof RangeError) throw nestingTooDeepError(m);
+        throw err;
+    }
+}
+
+/** Identity computation re-serializes the parsed message inside
+ *  identityInputOf; on Node 26 that second JSON.stringify can be the first
+ *  call to hit the engine's recursion limit. Keep the #5627 message id on
+ *  that path too. */
+function identityForStoredMessage(m: CoreMessage, content: string): string {
+    try {
+        return identityOfStoredContent(content);
+    } catch (err) {
+        if (err instanceof RangeError) throw nestingTooDeepError(m);
         throw err;
     }
 }
@@ -219,7 +234,7 @@ export function planStoredMessageRow(m: CoreMessage): HandoffReplyStashRow {
         msgId: m.id,
         content: split.content,
         hash: split.hash,
-        identity: identityOfStoredContent(split.content),
+        identity: identityForStoredMessage(m, split.content),
         role: typeof parsed.role === "string" ? parsed.role : "assistant",
         kind: typeof parsed.contentType === "string" ? parsed.contentType : "message",
         ...(split.media.length > 0 ? { media: split.media } : {}),
@@ -233,7 +248,7 @@ export function planStoredMessageRow(m: CoreMessage): HandoffReplyStashRow {
 export function coreMessageIdentity(m: CoreMessage): string {
     const raw = serializeForStore(m);
     const split = splitMediaContent(raw);
-    return identityOfStoredContent(split.content);
+    return identityForStoredMessage(m, split.content);
 }
 
 /** Builds rows + pointer sequences. Pure: no database touched, so tests can
@@ -258,7 +273,7 @@ export function planIngest(session: LegacySessionLike): IngestPlan {
         // #4390: the cross-save JOIN key is the POSITION-INDEPENDENT identity
         // (stored-bytes serialization minus id/wireIndex). content_hash stays
         // the byte-faithful CAS key; only the join moves to identity.
-        const identity = identityOfStoredContent(entry.content);
+        const identity = identityForStoredMessage(m, entry.content);
         const key = `${m.id}\u0000${identity}`;
         const existing = seqByIdentity.get(key);
         if (existing !== undefined) return existing;
@@ -398,7 +413,7 @@ export function planIngestDelta(
             msgId: m.id,
             content: split.content,
             hash: split.hash,
-            identity: identityOfStoredContent(split.content),
+            identity: identityForStoredMessage(m, split.content),
             role: parsed.role,
             kind: parsed.contentType ?? "message",
             ref: byRawRef[m.id] ?? null,
@@ -451,7 +466,7 @@ export function planIngestReanchor(session: LegacySessionLike): IngestPlan | nul
             msgId: m.id,
             content: split.content,
             hash: split.hash,
-            identity: identityOfStoredContent(split.content),
+            identity: identityForStoredMessage(m, split.content),
             role: parsed.role,
             kind: parsed.contentType ?? "message",
             ref: byRawRef[m.id] ?? null,

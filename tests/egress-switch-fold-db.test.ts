@@ -160,15 +160,33 @@ test("switch + fold across three wires: exact live sets, folds before AND after 
             assert.equal(r.status, 200, `plugin tool channel fold -> ${r.status}: ${lastFoldText.slice(0, 300)}`);
             await settle();
         };
-        // #8751: "" rows are server-side capture replies (recorded at generation
-        // time in every mode), not client conversation — exclude from the live set.
-        const live = () => (store!.egressOpLogStore()?.egressStateView(SID) ?? []).filter((v) => v.msgid !== "egress-system" && v.msgid !== "").map((v) => v.msgid);
+        // #8804: every conversation row has msgid ""; identity is the server
+        // rid, and capture-time reply rows (direction "res") are not client
+        // conversation. Classify the live request rows by their durable bytes
+        // content so the exact-set assertions still catch missing pins or
+        // undeleted folded rows.
+        const requestRows = () => (store!.egressOpLogStore()?.egressStateView(SID) ?? []).filter((v) => v.type !== "system" && v.direction !== "res");
+        const labelOf = (bytes: unknown): string => {
+            const s = String(bytes ?? "");
+            const short = /short (\d+):/.exec(s);
+            if (short) return `c${short[1]}`;
+            const long = /long (\d+):/.exec(s);
+            if (long) return `d${long[1]}`;
+            if (s.includes("fold summary d0..d14")) return "s0";
+            if (s.includes("fold summary c0..c3")) return "s1";
+            if (s.includes(IMG_B64) || /image/i.test(s)) return "im0";
+            if (s.includes("z0 recall")) return "z0";
+            if (s.includes("z1 recall")) return "z1";
+            if (s.includes("z2 final")) return "z2";
+            return `?${s.slice(0, 80)}`;
+        };
         const expectLive = (expected: string[], label: string): void => {
-            const now = live();
-            const missing = expected.filter((id) => !now.includes(id));
-            const extra = now.filter((id) => !expected.includes(id));
-            assert.deepEqual(missing, [], `${label}: missing ids (live: ${now.join(",")})`);
-            assert.deepEqual(extra, [], `${label}: undeleted rows (live: ${now.join(",")})`);
+            const now = requestRows().map((r) => labelOf(r.bytes));
+            assert.deepEqual(
+                [...now].sort(),
+                [...expected].sort(),
+                `${label}: exact request rows (live rids: ${requestRows().map((r) => r.rid).join(",")})`,
+            );
         };
         const switchLines = (mark: number): string[] => logs.slice(mark).filter((l) => l.includes("[lane-switch]") && l.includes(SID));
         const switchMark = () => logs.length;

@@ -129,6 +129,9 @@ test("egress flow: a fold carries its EXACT flow-space coordinates through the r
             assert.equal(await race(store!.afterNextFlush(SID), 20_000), true, "second flush settled");
         };
         const live = () => (store!.egressOpLogStore()?.egressStateView(SID) ?? []);
+        // #8804: every conversation row has msgid ""; identity is the rid.
+        // Capture-time reply rows (direction "res") are not request rows.
+        const requestRows = () => live().filter((v) => v.type !== "system" && v.direction !== "res");
 
         // ---- turn 1: a small pinned history (4 messages) ------------------
         const t1: Array<{ role: string; content: string }> = [];
@@ -136,10 +139,9 @@ test("egress flow: a fold carries its EXACT flow-space coordinates through the r
         const r1 = await post({ model: MODEL, stream: false, max_tokens: 1024, messages: t1, biliMsgIds: ["c0", "c1", "c2", "c3"] });
         assert.equal(r1.status, 200, `turn 1 -> ${r1.status}: ${r1.body.slice(0, 200)}`);
         await settle();
-        // #8751: "" rows are server-side capture replies (recorded at generation
-        // time in every mode), not client conversation — exclude from the pinned-id set.
-        const v1 = live().filter((v) => v.msgid !== "egress-system" && v.msgid !== "");
-        assert.deepEqual(v1.map((v) => v.msgid), ["c0", "c1", "c2", "c3"], `the pinned ids are the flow (${v1.map((v) => v.msgid).join(",")})`);
+        const v1 = requestRows();
+        assert.equal(v1.length, 4, `the flow holds the four request rows (got ${v1.length})`);
+        for (let i = 0; i < 4; i++) assert.ok(v1.some((v) => v.bytes.includes(`short ${i}:`)), `flow row carries short ${i}`);
         const sys = live().find((v) => v.msgid === "egress-system");
         assert.equal(sys?.rid, 0, `the system row is sentinel rid 0 (2026-11-29 re-cut: live and cold rebuild share one space) (got ${sys?.rid})`);
         assert.deepEqual(v1.map((v) => v.rid), [1, 2, 3, 4], `messages take rids dense from 1 (the system row is sentinel 0) (got ${v1.map((v) => v.rid).join(",")})`);
@@ -179,11 +181,10 @@ test("egress flow: a fold carries its EXACT flow-space coordinates through the r
         // that interval onto the block when it executed the call on the
         // stamped cores. Pre-fix the same fold landed [-1,-1] because
         // those ids never existed in the frozen unified-index table.
-        // #8751: exclude server-side capture reply rows (msgid="") from the client-id set.
-        const v3 = live().filter((v) => v.msgid !== "egress-system" && v.msgid !== "");
-        const numOf = new Map(v3.map((v) => [v.msgid, v.rid]));
-        assert.equal(numOf.get("d0"), 6, `d0 holds rid 6 (got ${numOf.get("d0")})`);
-        assert.equal(numOf.get("d14"), 20, `d14 holds rid 20 (got ${numOf.get("d14")})`);
+        const v3 = requestRows();
+        const ridOfLong = (i: number): number | undefined => v3.find((v) => v.bytes.includes(`long ${i}:`))?.rid;
+        assert.equal(ridOfLong(0), 6, `d0 holds rid 6 (got ${ridOfLong(0)})`);
+        assert.equal(ridOfLong(14), 20, `d14 holds rid 20 (got ${ridOfLong(14)})`);
 
         // While the plane is ON the session's live authority is the kernel
         // state itself (the unified-index projection is FROZEN — #7474 P2):

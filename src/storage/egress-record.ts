@@ -42,7 +42,8 @@
  * corrupted/truncated log).
  */
 
-import { diffEgressView, egressReplay, egressStructKeys, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, type EgressDirection, type EgressOp, type EgressViewRow } from "./egress-state.js";
+import { diffEgressView, egressReplay, egressStructKeys, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, LEADING_ACP_TAG_RE, type EgressDirection, type EgressOp, type EgressViewRow } from "./egress-state.js";
+export { LEADING_ACP_TAG_RE };
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, EgressBlockCorruptError, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
 import { log as loggerLog } from "../logger.js";
@@ -338,17 +339,33 @@ function egressHBase(id: string): string {
  * recorded direction ('res') — the diff emits no op for it, so a row's birth
  * direction is never rewritten. Mutates `next` in place. */
 function reconcileEchoedOrphans(prev: EgressViewRow[], next: EgressViewRow[]): void {
-    const orphanIds = new Set<string>();
+    const orphanDirections = new Map<string, EgressDirection>();
     for (const row of prev) {
         if (row.msgid === "") {
             const bid = egressRowBytesId(row.bytes);
-            if (bid !== undefined) orphanIds.add(egressHBase(bid));
+            if (bid !== undefined) {
+                const base = egressHBase(bid);
+                if (!orphanDirections.has(base)) orphanDirections.set(base, row.direction === "res" ? "res" : "req");
+            }
         }
     }
-    if (orphanIds.size === 0) return;
+    if (orphanDirections.size === 0) return;
     for (const row of next) {
-        if (row.msgid !== EGRESS_SYSTEM_MSGID && EGRESS_H_ROOT_RE.test(row.msgid) && orphanIds.has(egressHBase(row.msgid))) {
+        if (row.msgid === EGRESS_SYSTEM_MSGID) continue;
+        // #8781: buildEgressViewRows demotes an h_ id to the "" msgid sentinel,
+        // so the echoed row's canonical id lives only in its bytes.id.
+        let base: string | undefined;
+        if (EGRESS_H_ROOT_RE.test(row.msgid)) {
+            base = egressHBase(row.msgid);
+        } else if (row.msgid === "") {
+            const bid = egressRowBytesId(row.bytes);
+            if (bid !== undefined) base = egressHBase(bid);
+        }
+        if (base === undefined) continue;
+        const direction = orphanDirections.get(base);
+        if (direction !== undefined) {
             row.msgid = "";
+            row.direction = direction;
         }
     }
 }
@@ -598,11 +615,6 @@ export interface EgressSourceMsg {
     direction?: EgressDirection;
 }
 
-/** #8774: the leading acp citation tag a message's text may carry — the
- *  rid tag stampEgressCitations mints from the row's server-issued rid
- *  (#8759), or a kernel-assigned ref (refs.ts). Written with \x3c/\x3e
- *  escapes per the repo rule (XML tags never appear literally in source). */
-export const LEADING_ACP_TAG_RE = /^\x3cacp\b[^>]*>([^\x3c]*)\x3c\/acp\x3e/;
 
 /** #8774: the rid a message's text DECLARES in its own leading acp tag —
  *  undefined when untagged or the tag carries no parseable ref. The declared

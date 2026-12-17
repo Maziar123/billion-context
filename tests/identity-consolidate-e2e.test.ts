@@ -59,7 +59,6 @@ import { parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import { runStage0 } from "../src/snapshot/stage0.ts";
-import { FoundationRejectError } from "../src/snapshot/plane.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
@@ -152,6 +151,9 @@ test("A: a legacy (non-egress) session still runs the full l1 path — byte-iden
     let store = openStore(dir);
     let db: Db | null = null;
     const vd = () => { if (db === null) db = openSqliteDatabase(join(dir, "index.db")).db; return db; };
+    // #8804: the host-msgid pin is egress-off only — turn the plane off for
+    // this legacy-path test (the file default is ON for the egress cases).
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     try {
         const sid = "sess-legacy-e2e";
         const ctx = makeCtx(sid, [bm("l1"), bm("l2"), bm("l3"), bm("l4"), bm("l5")]);
@@ -171,6 +173,7 @@ test("A: a legacy (non-egress) session still runs the full l1 path — byte-iden
         assert.equal(d2.decision.replay, true);
         assert.ok(r2.pinned !== null && r2.pinned.length === 5, "the full-form pin re-stamps every turn (#6785: the pin runs on watermark-hit turns too) — the ECHO is the decision, not the pin");
     } finally {
+        process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
         closeStore(store, dir, db);
     }
 });
@@ -190,15 +193,14 @@ test("B: an egress-on session runs a STATELESS stage-0 — no l1 row ever, acros
         ctx.session.metadata["pluginAgent"] = "claude";
         const ustore = () => store.egressOpLogStore();
 
-        // turn 1 prepare: NO flow row exists yet and the egress save path is
-        // index-only (the op log, not a sessions row, is what marks the
-        // session egress-on) — so the FIRST turn runs the legacy path and
-        // leaves one dormant l1 row; stateless-ness starts at turn 2.
-        const d1 = ustore()!.snapStage0(sid, [...ids]);
-        assert.equal(d1.decision.mode, "issue", "turn 1 is still the legacy path — the flag is not durable yet");
+        // turn 1 prepare: #8804 makes the host-msgid pin an egress-off path
+        // — with the plane ON the server-issued rid is the identity, so the
+        // stamp lanes never run and the arm turn writes NO l1 row.
         const r1 = runStage0({ sessionId: sid, msgs, incomingMsgIds: [...ids], pluginMode: true, convBound: true, ...STAGE0_BASE });
-        assert.ok(r1.cohortRan && r1.pinned !== null, "the lane's full-form pin applied");
-        assert.equal(L1_COUNT(vd(), sid), 1, "the turn-1 legacy l1 row (dormant — never routed again once the flow row exists)");
+        assert.equal(r1.cohortRan, true, "the 2x2 cohort still arms for the bookkeeping verdict");
+        assert.equal(r1.pinned, null, "egress-plane ON: the legacy full-form pin is skipped");
+        assert.equal(r1.pinMode, null, "no pin-mode signal is emitted by the skipped pin branch");
+        assert.equal(L1_COUNT(vd(), sid), 0, "no l1 row is ever written for an egress-on session");
 
         // turn 1 save: the op log lands
         const row1 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", nowMs: 1_000_000 });
@@ -211,7 +213,7 @@ test("B: an egress-on session runs a STATELESS stage-0 — no l1 row ever, acros
         assert.equal(d2.decision.mode, "echo", "the egress verdict is replay math, not ledger math");
         assert.equal(d2.decision.replay, true);
         assert.equal(d2.decision.window.maxPos, 5, "frontier = MAX(rid): the system row is sentinel 0, the 5 messages rids 1..5");
-        assert.ok(r2.pinned !== null && r2.pinned.length === 5, "the full-form pin re-stamps every turn (#6785) — the ECHO is the decision, not the pin");
+        assert.equal(r2.pinned, null, "the legacy pin stays skipped on the steady-state egress turn");
 
         // turn 3: grown array — the new id lands AT the frontier, past it
         const msgs3 = [...msgs, bm("m6")];
@@ -220,13 +222,14 @@ test("B: an egress-on session runs a STATELESS stage-0 — no l1 row ever, acros
         assert.equal(d3.decision.mode, "anchor");
         assert.deepEqual(d3.decision.newIdPos, [{ id: "m6", pos: 6 }], "the new id's position comes from MAX(rid)");
         assert.equal(d3.decision.window.maxPos, 6);
-        assert.ok(r3.cohortRan && r3.pinned !== null);
+        assert.equal(r3.cohortRan, true);
+        assert.equal(r3.pinned, null, "the legacy pin stays skipped on the anchor turn");
         const row3 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: msgs3 as unknown as CoreMessage[], systemText: "sys", nowMs: 1_005_000 });
         assert.equal(row3.length, 7);
         await store.writeNow(persistable(ctx, msgs3));
 
-        // stateless from turn 2 on, pinned on the raw rows
-        assert.equal(L1_COUNT(vd(), sid), 1, "still exactly the dormant turn-1 row — no l1 row ever moves again");
+        // stateless throughout — no l1 row ever exists
+        assert.equal(L1_COUNT(vd(), sid), 0, "no l1 row ever — the egress-plane gate never routes through the legacy pin");
         assertDense(FLOW_SEQS(vd(), sid));
         assert.equal(FLOW_SEQS(vd(), sid).length, 7, "6 I-rows (turn 1) + 1 (turn 3)");
         assert.equal(egressStateView(vd(), sid).length, 7, "system row + 6 live messages");
@@ -241,7 +244,7 @@ test("B: an egress-on session runs a STATELESS stage-0 — no l1 row ever, acros
         const r4 = runStage0({ sessionId: sid, msgs: msgs3, incomingMsgIds: [...ids, "m6"], pluginMode: true, convBound: true, ...STAGE0_BASE });
         assert.equal(d4.decision.mode, "echo", "echo after restart — the op log is the authority");
         assert.equal(d4.decision.window.maxPos, 6);
-        assert.equal(L1_COUNT(vd(), sid), 1, "still just the dormant turn-1 row");
+        assert.equal(L1_COUNT(vd(), sid), 0, "still no l1 row after restart");
         assert.equal(store.egressOpLogStore()!.snapR3Latched(sid), false, "not latched");
     } finally {
         closeStore(store, dir, db);
@@ -324,23 +327,19 @@ test("D: the R3 latch lands on the sessions row, survives a restart, and the cle
     const vd = () => { if (db === null) db = openSqliteDatabase(join(dir, "index.db")).db; return db; };
     const sid = "sess-egress-r3";
     try {
+        // #8804: with the egress plane ON the host-msgid pin block — including
+        // its R3 fault path — never runs (row identity is the server rid), so
+        // a malformed declared array neither 400s nor latches.
         const ctx = makeCtx(sid, [bm("a"), bm("b"), bm("c")]);
-        ctx.session.metadata["egressAuthority"] = true;
-        await store.writeNow(persistable(ctx, ctx.messages));
-        // NO op log turn here — deliberately: the R3 fault path requires an
-        // EMPTY ledger (the #7574 exemption). With a non-empty ledger the
-        // mismatching tail silently degrades to the full signal (drift-class
-        // contract: never rejects); on an empty ledger a BROKEN short array
-        // (duplicate entry) is a collection fault (B1/D2). The host declares
-        // the channel but collects only 2 of 3; the sid is NOT convBound
-        // (no pluginAgent → the claim row is the proxy namespace → the store
-        // lookup says false).
-        const bad = () => runStage0({ sessionId: sid, msgs: ctx.messages as unknown as BiliMessage[], incomingMsgIds: ["a", "a"], pluginMode: true, ...STAGE0_BASE });
-        assert.throws(() => bad(), FoundationRejectError, "strike 1 → 400");
-        assert.throws(() => bad(), FoundationRejectError, "strike 2 → 400");
-        const r3 = bad();
-        assert.equal(r3.pinned, null, "strike 3 latches — the turn degrades to content-derived ids, no throw");
-        assert.equal(store.snapR3Latched(sid), true, "the store-level latch read is latched (sessions carrier)");
+        const r = runStage0({ sessionId: sid, msgs: ctx.messages as unknown as BiliMessage[], incomingMsgIds: ["a", "a"], pluginMode: true, ...STAGE0_BASE });
+        assert.equal(r.pinned, null, "egress-plane ON: the host-msgid pin is skipped");
+        assert.equal(r.pinMode, null, "no pin-mode signal from the skipped pin block");
+        assert.equal(store.snapR3Latched(sid), false, "the skipped R3 path did not latch the session");
+
+        // The sessions carrier (the egress-plane latch write path) itself:
+        // direct write, dual-carrier read, restart survival, roster and clear.
+        store.snapR3Latch(sid);
+        assert.equal(store.snapR3Latched(sid), true, "the latch is readable through the store facade");
 
         const col = (vd().prepare("SELECT r3_latched_at FROM sessions WHERE session_id = ?").get(sid) as { r3_latched_at: number | null }).r3_latched_at;
         assert.ok(col != null && col > 0, "the latch timestamp is on the SESSIONS row");

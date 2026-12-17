@@ -182,21 +182,20 @@ test("C7 switch matrix: {model, wire, both} × {bootstrap, steady, fold, fork} a
             await settle(sid);
         };
 
-        /** Live (non-system) msgids of the session's egress flow. The msgid=""
-         *  captured-reply residue (#8751 capture-at-generation: every server
-         *  reply is recorded when generated; the next turn's diff retires it)
-         *  is neither a pinned host id nor a fold remnant — it is filtered
-         *  here so the exact-set assertions govern the HOST ids only. */
-        const liveIds = (sid: string): string[] => (store!.egressOpLogStore()?.egressStateView(sid) ?? []).filter((v) => v.msgid !== "egress-system" && v.msgid !== "").map((v) => v.msgid);
-        /** Assert the live set CONTAINS the expected host ids and holds NO
-         *  id outside the expected set — catches both missing pins and
-         *  undeleted rows (e.g. a fold that failed to emit its D-ops). */
-        const expectLive = (sid: string, expected: string[], label: string): void => {
-            const live = liveIds(sid);
-            const missing = expected.filter((id) => !live.includes(id));
-            const extra = live.filter((id) => !expected.includes(id));
-            assert.deepEqual(missing, [], `${label}: every pinned id must be in the live flow (missing: ${missing}); live: ${live.join(",")}`);
-            assert.deepEqual(extra, [], `${label}: no undeleted rows may survive (extra: ${extra}); live: ${live.join(",")}`);
+        /** Live REQUEST rows of the session's egress flow. Under #8804 the
+         *  row identity is the server-issued rid; capture-time reply rows
+         *  (direction "res") are server-side residue and are filtered out. */
+        const requestRows = (sid: string): Array<{ rid?: number; bytes: string }> =>
+            (store!.egressOpLogStore()?.egressStateView(sid) ?? []).filter((v) => v.type !== "system" && v.direction !== "res");
+        /** Assert the exact live request row count and that every expected
+         *  content marker appears in a live row — catches missing rows,
+         *  undeleted fold remnants, and dropped switch content. */
+        const expectRequest = (sid: string, count: number, markers: string[], label: string): void => {
+            const rows = requestRows(sid);
+            assert.equal(rows.length, count, `${label}: exact live request row count (got ${rows.length})`);
+            for (const marker of markers) {
+                assert.ok(rows.some((r) => r.bytes.includes(marker)), `${label}: live row carries ${marker}`);
+            }
         };
         /** The [lane-switch] lines for `sid` logged since mark, if any. */
         const laneSwitchLines = (mark: number, sid: string): string[] => logs.slice(mark).filter((l) => l.includes("[lane-switch]") && l.includes(sid));
@@ -205,18 +204,27 @@ test("C7 switch matrix: {model, wire, both} × {bootstrap, steady, fold, fork} a
             let sid = `c7-${kind}-${phase}`;
             const logMark = logs.length;
             const seenMark = seen.length;
-            let expectedLive: string[] = [];
+            let expectedCount = 0;
+            let expectedMarkers: string[] = [];
+            let beforeReqRids: number[] = [];
+            let beforeHigh = 0;
             let switchStep: { prefix: string[]; tails: string[]; newTail: string } | null = null;
             switch (phase) {
                 case "bootstrap":
                     await fullTurn("/v1/chat/completions", MODEL_A, sid, ["a0", "a1", "a2"], [], "a3");
-                    expectedLive = ["a0", "a1", "a2", "a3"];
+                    expectedCount = 4;
+                    expectedMarkers = ["msg a3"];
+                    beforeReqRids = requestRows(sid).map((r) => r.rid!);
+                    beforeHigh = Math.max(...(store!.egressOpLogStore()?.egressStateView(sid) ?? []).map((r) => r.rid!));
                     switchStep = { prefix: ["a0", "a1", "a2"], tails: ["a3"], newTail: "a4" };
                     break;
                 case "steady":
                     await fullTurn("/v1/chat/completions", MODEL_A, sid, ["a0", "a1", "a2"], [], "a3");
                     await fullTurn("/v1/chat/completions", MODEL_A, sid, ["a0", "a1", "a2"], ["a3"], "a4");
-                    expectedLive = ["a0", "a1", "a2", "a3", "a4"];
+                    expectedCount = 5;
+                    expectedMarkers = ["msg a3", "msg a4"];
+                    beforeReqRids = requestRows(sid).map((r) => r.rid!);
+                    beforeHigh = Math.max(...(store!.egressOpLogStore()?.egressStateView(sid) ?? []).map((r) => r.rid!));
                     switchStep = { prefix: ["a0", "a1", "a2"], tails: ["a3", "a4"], newTail: "a5" };
                     break;
                 case "fold": {
@@ -229,8 +237,10 @@ test("C7 switch matrix: {model, wire, both} × {bootstrap, steady, fold, fork} a
                     const r1 = await post("/v1/chat/completions", sid, { model: MODEL_A, stream: false, max_tokens: 1024, messages: long, biliMsgIds: long.map((_, i) => `f${i}`) });
                     assert.equal(r1.status, 200, `fold-prime turn -> ${r1.status}: ${r1.body.slice(0, 200)}`);
                     await settle(sid);
-                    const primedLive = liveIds(sid);
-                    assert.ok(primedLive.length >= 100, `the prime turn recorded the full history (${primedLive.length} live rows)`);
+                    const primedRows = requestRows(sid);
+                    assert.equal(primedRows.length, 100, `the prime turn recorded the full history (${primedRows.length} live request rows)`);
+                    const primeReqRids = primedRows.map((r) => r.rid!);
+                    const primeHigh = Math.max(...(store!.egressOpLogStore()?.egressStateView(sid) ?? []).map((r) => r.rid!));
                     // the switch turn carries the folded view on the target wire
                     const t = TARGETS[kind];
                     const folded: Record<string, unknown> = { model: t.model, stream: false, max_tokens: 1024, biliMsgIds: ["fs0", "fs1", "fs2"] };
@@ -248,35 +258,60 @@ test("C7 switch matrix: {model, wire, both} × {bootstrap, steady, fold, fork} a
                     const r2 = await post(t.path, sid, folded);
                     assert.equal(r2.status, 200, `fold+switch turn -> ${r2.status}: ${r2.body.slice(0, 200)}`);
                     await settle(sid);
-                    const liveAfterFold = liveIds(sid);
-                    assert.ok(liveAfterFold.length < 20, `the fold shrank the flow via D-ops (${liveAfterFold.length} live rows vs 100 sent; tail: ${liveAfterFold.slice(-5).join(",")})`);
-                    assert.deepEqual(liveAfterFold, ["fs0", "fs1", "fs2"], `EXACT live set after the fold: the 100 prime rows (f0..f99) must all be D-ed, leaving exactly the folded view`);
-                    expectedLive = ["fs0", "fs1", "fs2"];
+                    const rowsAfterFold = requestRows(sid);
+                    assert.equal(rowsAfterFold.length, 3, `the fold shrank the flow via D-ops (${rowsAfterFold.length} live request rows vs 100 sent)`);
+                    for (const rid of primeReqRids) {
+                        assert.ok(!rowsAfterFold.some((r) => r.rid === rid), `prime row rid ${rid} must be retired by the fold's D-run`);
+                    }
+                    for (const row of rowsAfterFold) {
+                        assert.ok(row.rid! > primeHigh, `folded row rid ${row.rid} continues above the prime high water ${primeHigh}`);
+                    }
+                    expectedCount = 3;
+                    expectedMarkers = ["summary: a hundred long messages", "still there?", "after the fold"];
                     break;
                 }
                 case "fork": {
                     await fullTurn("/v1/chat/completions", MODEL_A, sid, ["p0", "p1", "p2"], [], "p3");
-                    const parentBefore = liveIds(sid);
-                    assert.deepEqual(parentBefore.sort(), ["p0", "p1", "p2", "p3"].sort(), `fork: the parent's live set must be exactly its pinned ids; got ${parentBefore.join(",")}`);
+                    const parentBeforeRows = requestRows(sid);
+                    assert.equal(parentBeforeRows.length, 4, `fork: the parent holds its 4 request rows`);
+                    assert.ok(parentBeforeRows.some((r) => r.bytes.includes("msg p3")), "fork: parent carries p3");
+                    const parentRids = parentBeforeRows.map((r) => r.rid!);
+                    const parentHigh = Math.max(...(store!.egressOpLogStore()?.egressStateView(sid) ?? []).map((r) => r.rid!));
                     const child = `${sid}-child`;
                     const forked = await (store as unknown as { forkEgressSnapshot: (s: string, c?: string) => Promise<{ childId: string }> }).forkEgressSnapshot(sid, child);
                     assert.equal(forked.childId, child);
                     // the child's FIRST turn is already on the target wire, reusing
-                    // every inherited host id and appending one new element
+                    // every inherited rid and appending one new element
                     await fullTurn(TARGETS[kind].path, TARGETS[kind].model, child, ["p0", "p1", "p2"], ["p3"], "p4");
-                    const childLive = liveIds(child);
-                    assert.deepEqual(childLive.sort(), ["p0", "p1", "p2", "p3", "p4"].sort(), `${kind}/fork: the child must inherit EVERY parent flow row and add exactly the new element; child live: ${childLive.join(",")}`);
-                    const parentAfter = liveIds(sid);
-                    assert.deepEqual(parentAfter.sort(), ["p0", "p1", "p2", "p3"].sort(), `${kind}/fork: the parent must be untouched by the child's turn (point copy, not a shared log); parent live: ${parentAfter.join(",")}`);
+                    const childRows = requestRows(child);
+                    assert.equal(childRows.length, 5, `${kind}/fork: the child inherits every parent request row and adds exactly one new element`);
+                    for (const rid of parentRids) {
+                        assert.ok(childRows.some((r) => r.rid === rid), `${kind}/fork: inherited rid ${rid} survives in the child`);
+                    }
+                    const childAdded = childRows.filter((r) => !parentRids.includes(r.rid!));
+                    assert.equal(childAdded.length, 1, `${kind}/fork: exactly one fresh request row`);
+                    assert.ok(childAdded[0]!.rid! > parentHigh, `${kind}/fork: fresh rid ${childAdded[0]!.rid} continues above parent high water ${parentHigh}`);
+                    assert.ok(childAdded[0]!.bytes.includes("msg p4"), `${kind}/fork: fresh row carries p4`);
+                    const parentAfterRows = requestRows(sid);
+                    assert.deepEqual(parentAfterRows.map((r) => r.rid).sort(), parentRids.slice().sort(), `${kind}/fork: the parent must be untouched by the child's turn (point copy, not a shared log)`);
                     sid = child;
-                    expectedLive = ["p0", "p1", "p2", "p3", "p4"];
+                    expectedCount = 5;
+                    expectedMarkers = ["msg p3", "msg p4"];
                     break;
                 }
             }
             if (switchStep) {
                 const t = TARGETS[kind];
                 await fullTurn(t.path, t.model, sid, switchStep.prefix, switchStep.tails, switchStep.newTail);
-                expectedLive = [...switchStep.prefix, ...switchStep.tails, switchStep.newTail];
+                expectedCount += 1;
+                expectedMarkers = [...expectedMarkers, `msg ${switchStep.newTail}`];
+                const nowRows = requestRows(sid);
+                for (const rid of beforeReqRids) {
+                    assert.ok(nowRows.some((r) => r.rid === rid), `${kind}/${phase}: inherited rid ${rid} survives the switch`);
+                }
+                const added = nowRows.filter((r) => !beforeReqRids.includes(r.rid!));
+                assert.equal(added.length, 1, `${kind}/${phase}: exactly one fresh request row on the switch turn`);
+                assert.ok(added[0]!.rid! > beforeHigh, `${kind}/${phase}: fresh rid ${added[0]!.rid} continues above ${beforeHigh}`);
             }
 
             // ---- the contract assertions ---------------------------------
@@ -288,12 +323,12 @@ test("C7 switch matrix: {model, wire, both} × {bootstrap, steady, fold, fork} a
             const last = seen.slice(seenMark).at(-1);
             const wantUrl = t.path === "/v1/messages" ? "/v1/messages" : t.path === "/v1/responses" ? "/v1/responses" : "/v1/chat";
             assert.ok(last && last.url.includes(wantUrl), `${kind}/${phase}: the upstream saw the target wire (${last?.url}); seen tail: ${JSON.stringify(seen.slice(seenMark).map((e) => e.url))}`);
-            const live = liveIds(sid);
-            assert.ok(live.length > 0, `${kind}/${phase}: the op log stayed alive (${live.length} ids)`);
+            const liveRows = requestRows(sid);
+            assert.ok(liveRows.length > 0, `${kind}/${phase}: the op log stayed alive (${liveRows.length} request rows)`);
             const view = store!.egressOpLogStore()?.egressStateView(sid) ?? [];
             assert.ok(view.length > 0, `${kind}/${phase}: the live view exists`);
             // ---- exact-set + lane-switch log assertions -------------------
-            expectLive(sid, expectedLive, `${kind}/${phase}: exact live set — every pinned id survives the switch, nothing extra, nothing lost`);
+            expectRequest(sid, expectedCount, expectedMarkers, `${kind}/${phase}: exact live set — every request row survives the switch, nothing extra, nothing lost`);
             const laneLines = laneSwitchLines(logMark, sid);
             if (kind === "model") {
                 assert.deepEqual(laneLines, [], `${kind}/${phase}: a MODEL switch on the same wire must NOT log a lane switch: ${laneLines.join(" | ")}`);
@@ -305,7 +340,7 @@ test("C7 switch matrix: {model, wire, both} × {bootstrap, steady, fold, fork} a
                 const dir = kind === "wire" ? "openai -> anthropic" : "openai -> responses";
                 assert.ok(laneLines[0].includes(dir), `${kind}/${phase}: the lane-switch line must name the direction ${dir}: ${laneLines[0]}`);
             }
-            console.log(`  ✓ ${kind}/${phase} — ${t.label}: ${live.length} pinned ids, ${view.length} live rows`);
+            console.log(`  ✓ ${kind}/${phase} — ${t.label}: ${liveRows.length} request rows, ${view.length} live rows`);
         };
 
         for (const kind of ["model", "wire", "both"] as Kind[]) {

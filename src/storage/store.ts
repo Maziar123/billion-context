@@ -1315,6 +1315,13 @@ export class UnifiedStore {
             .all(sessionId) as { block_id: string; one_json: string | null; full_json: string }[];
         const rowMap = new Map(existing.map((r) => [r.block_id, r]));
         const incoming: Record<string, unknown> = {};
+        const legacyRaw = this.getOrphansJson(sessionId);
+        if (legacyRaw !== null) {
+            try {
+                const parsed = JSON.parse(legacyRaw) as Record<string, unknown>;
+                if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) Object.assign(incoming, parsed);
+            } catch { /* corrupt legacy column → treat as absent */ }
+        }
         if (incomingJson !== null) {
             try {
                 const parsed = JSON.parse(incomingJson) as Record<string, unknown>;
@@ -1339,8 +1346,7 @@ export class UnifiedStore {
         for (const row of existing) {
             if (!incomingIds.has(row.block_id)) del.run(sessionId, row.block_id);
         }
-        const col = this.getOrphansJson(sessionId);
-        if (col !== null) {
+        if (legacyRaw !== null) {
             // Only the legacy migration step writes; steady-state columns are
             // already NULL (PR#6785 review: the unconditional UPDATE made
             // every ingest a sessions-row writer, contradicting the
@@ -3991,8 +3997,11 @@ export class UnifiedStore {
             }
             // #6785 step 7: the reaped-block journal lives in orphan_blocks
             // now (same merge semantics the column had — incoming entries win
-            // on key collision, trimmed entries survive).
-            this.applyOrphanBlocks(sessionId, orphanContents.size > 0 ? JSON.stringify(Object.fromEntries(orphanContents)) : null);
+            // on key collision, trimmed entries survive). An empty map on a
+            // re-reap must not clear previously journaled contents.
+            if (orphanContents.size > 0) {
+                this.applyOrphanBlocks(sessionId, JSON.stringify(Object.fromEntries(orphanContents)));
+            }
         });
     }
 

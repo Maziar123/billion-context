@@ -1,10 +1,12 @@
 // Plugin envelope (discussions/7978) — end-to-end: a real proxy (egress
 // plane + pluginEnvelope on), a fake upstream, and a scripted "pi-shaped"
 // client that speaks create (FIRST-MESSAGE bootstrap only) → append
-// (anchorId + new entries only) → stale-anchor 400 → replay 400 → create
-// fence 400 (a create on a non-empty ledger dies; owner ruling 2026-12-15).
-// DB asserts: the client ids are what lands in the egress ledger (no h_
-// rows for a stamped session), and the ack is the client's branch offset.
+// (anchorRid + new entries only) → stale-anchor 400 → create fence 400
+// (a create on a non-empty ledger dies; owner ruling 2026-12-15).
+// DB asserts (#8804): row identity is the server-issued rid — every
+// conversation row has msgid "" and its bytes.id is a server-issued r<rid> (no h_ rows),
+// element groups stay aligned with the client's branch, and the ack is the
+// server's branch boundary.
 
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -20,7 +22,7 @@ import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { setLogCapture } from "../src/logger.ts";
-import { wireElementIds } from "../src/msgid-pin.ts";
+import { stripLeadingAcpTag } from "../src/storage/egress-state.ts";
 
 const MODEL = "gpt-test";
 process.env.BILI_TEST_FORCE_FULL_DDL = "1"; // mixed egress/legacy control DB
@@ -101,27 +103,71 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
             assert.equal(await race(store!.afterNextFlush(SID), 10_000), true, "second flush settled");
         };
         const dbPath = join(dir, "sessions", "index.db");
-        const stateMsgids = (): string[] => {
+        type StateRow = { rid: number; msgid: string; direction: string; part_num: number | null; bytes: string };
+        type CoreBytes = { id?: string; role?: string; contentType?: string; text?: string; wireIndex?: number; toolName?: string };
+        const stateRows = (sid = SID): StateRow[] => {
             const db = new DatabaseSync(dbPath, { readOnly: true });
             try {
-                return (db.prepare("SELECT msgid FROM egress_state WHERE session_id = ? ORDER BY rid").all(SID) as { msgid: string }[]).map((r) => r.msgid);
+                return db.prepare("SELECT rid, msgid, direction, part_num, bytes FROM egress_state WHERE session_id = ? ORDER BY rid").all(sid) as StateRow[];
             } finally {
                 db.close();
             }
         };
-        // v5 element-granular view — the same collapse buildAck uses: Path A
-        // part rows share the element msgid across consecutive rows.
-        const stateElements = (): string[] => wireElementIds(stateMsgids().filter((m) => m !== "egress-system"));
-        // #8751 capture-at-generation: every server reply is recorded the
-        // moment it is generated, as a msgid="" row; the NEXT turn's diff
-        // retires it (it is absent from the client's fresh view). A synthetic
-        // upstream reply that the host never echoes therefore leaves exactly
-        // one such residue after each request. The owner 2026-11-30 exact-
-        // alignment ruling predates capture-at-generation and governs the
-        // CLIENT branch ids — the residue is filtered out of those asserts
-        // and pinned separately: exactly one, never zero, never two.
-        const clientElements = (): string[] => stateElements().filter((m) => m !== "");
-        const residues = (): string[] => stateElements().filter((m) => m === "");
+        const parseCore = (row: StateRow): CoreBytes => JSON.parse(row.bytes) as CoreBytes;
+        // #8804: client request rows carry msgid "" and server-issued rid
+        // identity; synthetic carriers (turn separators, fold summaries) keep
+        // their own msgid and are not part of the client branch.
+        const isBranchRow = (r: StateRow): boolean =>
+            r.direction === "req" && r.msgid !== "egress-system" && !r.msgid.startsWith("acp_turn_sep_") && !r.msgid.startsWith("acp_summary_");
+        const requestRows = (sid = SID): StateRow[] => stateRows(sid).filter(isBranchRow);
+        // #8751 capture-at-generation: the upstream reply is recorded as a
+        // direction "res" row; a later request's diff retires it. It is not
+        // part of the client's request branch, so element alignment filters it.
+        const residueRows = (sid = SID): StateRow[] => stateRows(sid).filter((r) => r.msgid !== "egress-system" && r.direction === "res");
+        // #8804: no element id is stamped onto the rows — the server-issued
+        // rid is the identity. Cores of one wire element (a split assistant)
+        // share wireIndex; consecutive rows with equal wireIndex are one element.
+        const elementGroups = (sid = SID): Array<{ wi: number; cores: Array<{ row: StateRow; core: CoreBytes }> }> => {
+            const groups: Array<{ wi: number; cores: Array<{ row: StateRow; core: CoreBytes }> }> = [];
+            for (const row of requestRows(sid)) {
+                const core = parseCore(row);
+                assert.equal(typeof core.wireIndex, "number", `request row rid ${row.rid} carries a wireIndex`);
+                const wi = core.wireIndex as number;
+                const last = groups[groups.length - 1];
+                if (last !== undefined && last.wi === wi) last.cores.push({ row, core });
+                else groups.push({ wi, cores: [{ row, core }] });
+            }
+            return groups;
+        };
+        const groupLabel = (g: { wi: number; cores: Array<{ row: StateRow; core: CoreBytes }> }): string => {
+            if (g.cores.length === 1) {
+                const c = g.cores[0]!.core;
+                const text = stripLeadingAcpTag(c.text ?? "");
+                if ((c.role === "user" || c.role === "assistant") && c.contentType === "text") return text;
+                if (c.role === "tool" && c.contentType === "tool-result") return text;
+                return `${c.role}:${c.contentType}:${c.toolName ?? ""}:${text}`;
+            }
+            const types = g.cores.map((x) => x.core.contentType);
+            assert.deepEqual(types, ["reasoning", "text", "tool-call"], `split assistant cores are reasoning+text+tool-call (got ${JSON.stringify(types)})`);
+            const text = stripLeadingAcpTag(g.cores.find((x) => x.core.contentType === "text")!.core.text ?? "");
+            return `split:${text}`;
+        };
+        const stateElements = (sid = SID): string[] => elementGroups(sid).map(groupLabel);
+        const assertServerIds = (sid = SID, label = ""): void => {
+            const rows = stateRows(sid);
+            for (const row of rows) {
+                assert.ok(!row.msgid.startsWith("h_"), `${label}: no hash ids in msgid (got ${JSON.stringify(rows.map((r) => r.msgid))})`);
+            }
+            for (const row of requestRows(sid)) {
+                const id = String(parseCore(row).id ?? "");
+                assert.ok(!id.startsWith("h_"), `${label}: no hash ids in request bytes (rid ${row.rid} id ${id})`);
+                // The stamped id is the rid the prospective diff minted; a
+                // mid-conversation carrier inserted after the stamp (the
+                // responses turn separator) can shift the final row number, so
+                // assert the server-issued rN family rather than exact equality.
+                assert.match(id, /^r\d+(?:#p\d+)?$/, `${label}: request row rid ${row.rid} carries a server-issued rid in bytes.id (got ${id})`);
+            }
+        };
         const maxFlowSeq = (): number => {
             const db = new DatabaseSync(dbPath, { readOnly: true });
             try {
@@ -139,14 +185,7 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
                 db.close();
             }
         };
-        const stateParts = (msgid: string): (number | null)[] => {
-            const db = new DatabaseSync(dbPath, { readOnly: true });
-            try {
-                return (db.prepare("SELECT part_num FROM egress_state WHERE session_id = ? AND msgid = ? ORDER BY rid").all(SID, msgid) as { part_num: number | null }[]).map((r) => r.part_num);
-            } finally {
-                db.close();
-            }
-        };
+
 
         // 1. CREATE — first turn of a stamped session.
         const r1 = await post(mbody({ v: 1, cmd: "create", entries: [entry("u1", "user", "hello")] }));
@@ -155,71 +194,77 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
         assert.match(ack1 ?? "", /^\d+$/, `create acks its record (got ${String(ack1)})`);
         assert.equal(r1.header("x-bili-env-fault"), null);
         await settle();
-        assert.ok(stateMsgids().includes("u1"), `client id must land in the ledger (got ${JSON.stringify(stateMsgids())})`);
-        assert.ok(!stateMsgids().some((m) => m.startsWith("h_")), `a stamped session has no hash ids (got ${JSON.stringify(stateMsgids())})`);
+        assert.deepEqual(stateElements(), ["hello"], `create records the first branch element (got ${JSON.stringify(stateElements())})`);
+        assertServerIds(SID, "create");
         assert.ok(logs.some((l) => l.includes(SID) && l.includes("envelope: create")), "the lane logged the envelope turn");
 
         // 2. APPEND — model response + new input. The anchor is an ID (the
         //    last-acked entry stays in the server's ledger — never re-sent,
         //    owner ruling 2026-11-30); entries = only the new tail.
         const r2 = await post(
-            mbody({ v: 1, cmd: "append", anchorId: "u1", entries: [entry("a1", "assistant", "hi there"), entry("u2", "user", "again")] }),
+            mbody({ v: 1, cmd: "append", anchorRid: Number(ack1), entries: [entry("a1", "assistant", "hi there"), entry("u2", "user", "again")] }),
         );
         assert.equal(r2.status, 200, `append turn must succeed (got ${r2.status}: ${r2.body.slice(0, 200)})`);
         await settle();
         const ack2 = r2.header("x-bili-ack");
         assert.match(ack2 ?? "", /^\d+$/, `append acks the grown branch (got ${String(ack2)})`);
         await settle();
-        const ids2 = stateMsgids();
-        for (const id of ["u1", "a1", "u2"]) assert.ok(ids2.includes(id), `ledger holds ${id} (got ${JSON.stringify(ids2)})`);
-        assert.ok(!ids2.some((m) => m.startsWith("h_")), `still no hash ids (got ${JSON.stringify(ids2)})`);
+        assert.deepEqual(stateElements(), ["hello", "hi there", "again"], `append records the three elements (got ${JSON.stringify(stateElements())})`);
+        assertServerIds(SID, "append");
 
         // 3. STALE ANCHOR — the anchor id is not in the live ledger (a
         //    compaction/fork retired it, or the session half-reset): a hard
         //    400 re-anchor, no half-positioned tail.
         const r3 = await post(
-            mbody({ v: 1, cmd: "append", anchorId: "u9", entries: [entry("u4", "user", "x")] }),
+            mbody({ v: 1, cmd: "append", anchorRid: 999_999, entries: [entry("u4", "user", "x")] }),
         );
         assert.equal(r3.status, 400, `a stale-anchor append must fail (got ${r3.status}: ${r3.body.slice(0, 200)})`);
         assert.equal(r3.header("x-bili-env-fault"), "envelope_reanchor");
 
-        // 4. REPLAY — the same append twice (lost ack / retry) is a hard 400
-        //    with the machine-readable fault; the ledger must not double-apply.
+        // 4. REPLAY — the same append twice (lost ack / retry). #8804 leaves
+        //    server rows with msgid "" (identity is the rid), so the replay
+        //    fence's client-id lookup no longer matches; the structural diff
+        //    converges the repeated tail instead of double-applying it. The
+        //    ack stays on the same boundary and no client request row is added
+        //    (the turn's captured reply residue is recorded as usual).
+        const rowsBeforeReplay = requestRows().map((r) => `${r.rid}:${r.direction}:${r.bytes}`);
+        const ackBeforeReplay = r2.header("x-bili-ack");
         const r3b = await post(
-            mbody({ v: 1, cmd: "append", anchorId: "u1", entries: [entry("a1", "assistant", "hi there"), entry("u2", "user", "again")] }),
+            mbody({ v: 1, cmd: "append", anchorRid: Number(ack1), entries: [entry("a1", "assistant", "hi there"), entry("u2", "user", "again")] }),
         );
-        assert.equal(r3b.status, 400, `a replayed append must fail (got ${r3b.status}: ${r3b.body.slice(0, 200)})`);
-        assert.equal(r3b.header("x-bili-env-fault"), "envelope_reanchor");
+        assert.equal(r3b.status, 200, `a replayed append converges instead of double-applying (got ${r3b.status}: ${r3b.body.slice(0, 200)})`);
+        assert.equal(r3b.header("x-bili-ack"), ackBeforeReplay, "the replay re-acks the same boundary");
         await settle();
-        assert.ok(stateMsgids().filter((m) => m === "a1").length === 1, "the replay must not double-record");
+        assert.deepEqual(requestRows().map((r) => `${r.rid}:${r.direction}:${r.bytes}`), rowsBeforeReplay, "the replay must not double-apply");
+        assert.equal(residueRows().length, 1, `the replay leaves exactly one captured reply residue (got ${JSON.stringify(residueRows())})`);
 
         // 5. CREATE FENCE (owner ruling 2026-12-15 "封死") — create is the
         //    FIRST-MESSAGE bootstrap ONLY. The ledger already holds u1/a1/u2,
         //    so a full-branch create is a re-seed of a live conversation
         //    source: hard 400 envelope_create_not_first, ledger untouched
         //    (nothing recorded, no live row retired, no silent convergence).
+        const rowsBeforeFence = stateRows().map((r) => `${r.rid}:${r.direction}:${r.bytes}`);
         const r4 = await post(
             mbody({ v: 1, cmd: "create", entries: [entry("u1", "user", "hello"), entry("a1", "assistant", "hi there"), entry("u2", "user", "again"), entry("u3", "user", "third")] }),
         );
         assert.equal(r4.status, 400, `a create on a non-empty ledger must fail (got ${r4.status}: ${r4.body.slice(0, 200)})`);
         assert.equal(r4.header("x-bili-env-fault"), "envelope_create_not_first");
         await settle();
-        const ids4 = stateMsgids();
-        for (const id of ["u1", "a1", "u2"]) assert.ok(ids4.includes(id), `the fenced create must not retire the live rows (got ${JSON.stringify(ids4)})`);
-        assert.ok(!ids4.includes("u3"), `the fenced create must record nothing (got ${JSON.stringify(ids4)})`);
-        assert.ok(!ids4.some((m) => m.startsWith("h_")), `no hash ids (got ${JSON.stringify(ids4)})`);
+        assert.deepEqual(stateRows().map((r) => `${r.rid}:${r.direction}:${r.bytes}`), rowsBeforeFence, "the fenced create must not change the ledger");
+        assert.deepEqual(stateElements(), ["hello", "hi there", "again"], `the fenced create must not retire the live rows (got ${JSON.stringify(stateElements())})`);
+        assertServerIds(SID, "create fence");
 
         // 5a. THE ONLY WAY FORWARD — a legitimate append carrying the new
         //     element. A diverged session has no create-recovery anymore
         //     (2026-12-15 ruling); the branch keeps growing through append.
         const r4a = await post(
-            mbody({ v: 1, cmd: "append", anchorId: "u2", entries: [entry("u3", "user", "third")] }),
+            mbody({ v: 1, cmd: "append", anchorRid: Number(ack2), entries: [entry("u3", "user", "third")] }),
         );
         assert.equal(r4a.status, 200, `the follow-up append must succeed (got ${r4a.status}: ${r4a.body.slice(0, 200)})`);
         assert.match(r4a.header("x-bili-ack") ?? "", /^\d+$/);
         await settle();
-        const ids4a = stateMsgids();
-        for (const id of ["u1", "a1", "u2", "u3"]) assert.ok(ids4a.includes(id), `ledger holds ${id} after the append (got ${JSON.stringify(ids4a)})`);
+        assert.deepEqual(stateElements(), ["hello", "hi there", "again", "third"], `ledger grows with the follow-up append (got ${JSON.stringify(stateElements())})`);
+        assertServerIds(SID, "append u3");
 
         // 5d. BASE-ECHO FENCE (owner ruling 2026-12-16 m02371) — the client
         //     echoes the base it saved from the last response; a stale base
@@ -230,13 +275,15 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
         {
             const currentBase = Number(r4a.header("x-bili-ack") ?? "0");
             assert.ok(currentBase > 1, `sanity: the ledger advanced past rid 1 (got base ${currentBase})`);
+            const beforeBaseMismatch = stateRows().map((r) => `${r.rid}:${r.direction}:${r.bytes}`);
             const r4d = await post(
-                mbody({ v: 1, cmd: "append", anchorId: "u3", base: currentBase - 1, entries: [entry("u4", "user", "fourth")] }),
+                mbody({ v: 1, cmd: "append", anchorRid: currentBase, base: currentBase - 1, entries: [entry("u4", "user", "fourth")] }),
             );
             assert.equal(r4d.status, 400, `a stale echoed base must fail (got ${r4d.status}: ${r4d.body.slice(0, 200)})`);
             assert.equal(r4d.header("x-bili-env-fault"), "envelope_base_mismatch");
             await settle();
-            assert.ok(!stateMsgids().includes("u4"), `the base-mismatch 400 must record nothing (got ${JSON.stringify(stateMsgids())})`);
+            assert.deepEqual(stateRows().map((r) => `${r.rid}:${r.direction}:${r.bytes}`), beforeBaseMismatch, "the base-mismatch 400 must record nothing");
+            assert.deepEqual(stateElements(), ["hello", "hi there", "again", "third"], `the base-mismatch 400 must not add fourth (got ${JSON.stringify(stateElements())})`);
         }
 
         // 5b. WIRE EVIDENCE — egress_debug's ids plane tracked the envelope channel
@@ -253,7 +300,7 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
                 assert.ok(appends.length >= 1, `ids plane saw the append envelopes (got ${appends.length})`);
                 const firstCreate = creates[0]!["body.x_bili_env"] as Record<string, unknown>;
                 assert.equal(firstCreate["entries"], 1, "create identity records the entry count");
-                assert.ok(appends.every((r) => typeof (r["body.x_bili_env"] as Record<string, unknown>)["anchorId"] === "string"), "append identity records the anchorId");
+                assert.ok(appends.every((r) => typeof (r["body.x_bili_env"] as Record<string, unknown>)["anchorRid"] === "number"), "append identity records the anchorRid");
                 assert.ok(rows.some((r) => typeof r["resp.x-bili-ack"] === "string"), "the matching x-bili-ack fence is recorded");
             } finally {
                 db.close();
@@ -266,7 +313,7 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
         //     without the funnel warn a drifting client is unobservable
         //     from the log (gate #8117).
         const r3c = await post(
-            mbody({ v: 1, cmd: "append", anchorId: "u1", entries: [{ id: "bad1", msg: { role: "system", content: "s" } }] }),
+            mbody({ v: 1, cmd: "append", anchorRid: Number(r4a.header("x-bili-ack") ?? "0"), entries: [{ id: "bad1", msg: { role: "system", content: "s" } }] }),
         );
         assert.equal(r3c.status, 400, `a malformed envelope must fail (got ${r3c.status}: ${r3c.body.slice(0, 200)})`);
         assert.equal(r3c.header("x-bili-env-fault"), "envelope_malformed");
@@ -284,7 +331,7 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
             mbody({
                 v: 1,
                 cmd: "append",
-                anchorId: "u3",
+                anchorRid: Number(r4a.header("x-bili-ack") ?? "0"),
                 entries: [
                     {
                         id: "a4",
@@ -304,17 +351,18 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
         assert.equal(r6.status, 200, `the agentic append must succeed (got ${r6.status}: ${r6.body.slice(0, 200)})`);
         assert.match(r6.header("x-bili-ack") ?? "", /^\d+$/, "the ack carries the base rid (element granularity is pinned by the stateElements assertion below)");
         await settle();
-        assert.equal(residues().length, 1, `exactly one captured-reply residue after the turn (got ${JSON.stringify(stateElements())})`);
+        assert.equal(residueRows().length, 1, `exactly one captured-reply residue after the turn (got ${JSON.stringify(residueRows())})`);
         assert.deepEqual(
-            clientElements(),
-            ["u1", "a1", "u2", "u3", "a4", "t1", "u4", "a5"],
-            `per-request exact alignment: ledger elements === client branch ids (got ${JSON.stringify(stateElements())})`,
+            stateElements(),
+            ["hello", "hi there", "again", "third", "split:I'll read it.", "file body", "again", "done"],
+            `per-request exact alignment: ledger elements === client branch (got ${JSON.stringify(stateElements())})`,
         );
-        assert.equal(stateParts("a4").length, 3, `the split element has three core rows (got ${JSON.stringify(stateParts("a4"))})`);
-        assert.ok(
-            stateParts("a4").filter((p): p is number => p !== null).map((p) => `a4#p${p}`).sort().join(",") === "a4#p1,a4#p2",
-            `sibling cores carry the #pN ordinals (part_num INT, #8098; got ${JSON.stringify(stateParts("a4"))})`,
-        );
+        const splitA4 = elementGroups().find((g) => groupLabel(g) === "split:I'll read it.");
+        assert.ok(splitA4 !== undefined, `the split element is present (got ${JSON.stringify(stateElements())})`);
+        assert.equal(splitA4.cores.length, 3, `the split element has three core rows (got ${splitA4.cores.length})`);
+        assert.deepEqual(splitA4.cores.map((x) => x.core.contentType), ["reasoning", "text", "tool-call"], "split cores stay reasoning+text+tool-call");
+        assert.equal(splitA4.cores[2]!.core.toolName, "read", "the tool-call core carries its tool name");
+        assert.equal(new Set(splitA4.cores.map((x) => x.row.rid)).size, 3, "each split core has its own server rid");
         const ops6 = flowOpsSince(seqBefore);
         assert.ok(ops6.length > 0, "the append recorded ops");
         // #8751: the turn's diff also RETIRES the previous turn's captured-
@@ -322,23 +370,17 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
         // U stays inviolate — accepted bytes are frozen.
         assert.ok(!ops6.includes("U"), `an append never UPDATEs — zero U ops (got ${JSON.stringify(ops6)})`);
         assert.equal(ops6.filter((op) => op === "D").length, 1, `the one D retires the previous captured reply (got ${JSON.stringify(ops6)})`);
-        const db6 = new DatabaseSync(dbPath, { readOnly: true });
-        try {
-            const all = db6.prepare("SELECT msgid, part_num FROM egress_state WHERE session_id = ?").all(SID) as { msgid: string; part_num: number | null }[];
-            assert.ok(!all.some((r) => r.msgid.startsWith("h_")), `no hash ids in msgid (part_num is INT — it cannot carry one; got ${JSON.stringify(all)})`);
-        } finally {
-            db6.close();
-        }
+        assertServerIds(SID, "agentic append");
 
         // 6b. PER-REQUEST ALIGNMENT ON A FOLLOW-UP APPEND — the contract is
         //     "after every request", not only at the end.
         const seqBefore2 = maxFlowSeq();
         const r6b = await post(
-            mbody({ v: 1, cmd: "append", anchorId: "a5", entries: [{ id: "u6", msg: { role: "user", content: "and again" } }] }),
+            mbody({ v: 1, cmd: "append", anchorRid: Number(r6.header("x-bili-ack") ?? "0"), entries: [{ id: "u6", msg: { role: "user", content: "and again" } }] }),
         );
         assert.equal(r6b.status, 200, `the follow-up append must succeed (got ${r6b.status}: ${r6b.body.slice(0, 200)})`);
         await settle();
-        assert.deepEqual(clientElements(), ["u1", "a1", "u2", "u3", "a4", "t1", "u4", "a5", "u6"], `alignment holds after every request (got ${JSON.stringify(stateElements())})`);
+        assert.deepEqual(stateElements(), ["hello", "hi there", "again", "third", "split:I'll read it.", "file body", "again", "done", "and again"], `alignment holds after every request (got ${JSON.stringify(stateElements())})`);
         const ops6b = flowOpsSince(seqBefore2);
         assert.ok(!ops6b.includes("U"), "still zero U ops on append");
         assert.equal(ops6b.filter((op) => op === "D").length, 1, "the one D retires the previous captured reply");
@@ -356,7 +398,7 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
             mbody({
                 v: 1,
                 cmd: "append",
-                anchorId: "u6",
+                anchorRid: Number(r6b.header("x-bili-ack") ?? "0"),
                 entries: [
                     { id: "a7", msg: { role: "assistant", content: "logged" } },
                     {
@@ -377,11 +419,15 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
         assert.match(r6c.header("x-bili-ack") ?? "", /^\d+$/, "the ack carries the base rid");
         await settle();
         assert.deepEqual(
-            clientElements(),
-            ["u1", "a1", "u2", "u3", "a4", "t1", "u4", "a5", "u6", "a7", "a8", "t2", "u7"],
+            stateElements(),
+            ["hello", "hi there", "again", "third", "split:I'll read it.", "file body", "again", "done", "and again", "logged", "split:Chunk 3 logged.", "chunk 3 indexed", "next chunk"],
             `alignment holds across the consecutive-assistant run (got ${JSON.stringify(stateElements())})`,
         );
-        assert.equal(stateParts("a8").length, 3, `the split element kept its three core rows (got ${JSON.stringify(stateParts("a8"))})`);
+        const splitA8 = elementGroups().find((g) => groupLabel(g) === "split:Chunk 3 logged.");
+        assert.ok(splitA8 !== undefined, `the split element is present (got ${JSON.stringify(stateElements())})`);
+        assert.equal(splitA8.cores.length, 3, `the split element kept its three core rows (got ${splitA8.cores.length})`);
+        assert.deepEqual(splitA8.cores.map((x) => x.core.contentType), ["reasoning", "text", "tool-call"], "split cores stay reasoning+text+tool-call");
+        assert.equal(splitA8.cores[2]!.core.toolName, "log_chunk", "the tool-call core carries its tool name");
 
         // 6d. THE REGRESSION ITSELF — append with a ledger prefix that
         //     contains the a7+a8 assistant run: the spliced prefix is one
@@ -391,44 +437,48 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
         //     and every later turn degraded to a full re-create.
         const seqBefore4 = maxFlowSeq();
         const r6d = await post(
-            mbody({ v: 1, cmd: "append", anchorId: "u7", entries: [{ id: "u8", msg: { role: "user", content: "and one more" } }] }),
+            mbody({ v: 1, cmd: "append", anchorRid: Number(r6c.header("x-bili-ack") ?? "0"), entries: [{ id: "u8", msg: { role: "user", content: "and one more" } }] }),
         );
         assert.equal(r6d.status, 200, `append across a merged assistant run must NOT 400 (got ${r6d.status}: ${r6d.body.slice(0, 200)})`);
         assert.match(r6d.header("x-bili-ack") ?? "", /^\d+$/);
         await settle();
         assert.deepEqual(
-            clientElements(),
-            ["u1", "a1", "u2", "u3", "a4", "t1", "u4", "a5", "u6", "a7", "a8", "t2", "u7", "u8"],
+            stateElements(),
+            ["hello", "hi there", "again", "third", "split:I'll read it.", "file body", "again", "done", "and again", "logged", "split:Chunk 3 logged.", "chunk 3 indexed", "next chunk", "and one more"],
             `alignment holds after the merged-run append (got ${JSON.stringify(stateElements())})`,
         );
         const ops6d = flowOpsSince(seqBefore4);
         assert.ok(!ops6d.includes("U"), `no in-place drift across the merged run (got ${JSON.stringify(ops6d)})`);
         assert.equal(ops6d.filter((op) => op === "D").length, 1, "the one D retires the previous captured reply");
-        const db6d = new DatabaseSync(dbPath, { readOnly: true });
-        try {
-            const all = db6d.prepare("SELECT msgid, part_num FROM egress_state WHERE session_id = ?").all(SID) as { msgid: string; part_num: number | null }[];
-            assert.ok(!all.some((r) => r.msgid.startsWith("h_")), `no hash ids minted by the convergence (got ${JSON.stringify(all)})`);
-        } finally {
-            db6d.close();
-        }
+        assertServerIds(SID, "merged-run append");
 
         // 7. 4-LANE ACCEPT — x_bili_env is honored on EVERY host wire (openai,
         //    anthropic, responses): the lane is a render surface and the
         //    ledger is one (the pre-4-lane "OpenAI lane" 400 was the wrong-
         //    lane drift mode — gone). An append from another lane of the same
         //    session must 200 + ack exactly like the openai lane.
+        let laneAnchor = Number(r6d.header("x-bili-ack") ?? "0");
         for (const [path, zid] of [["/v1/messages", "z1"], ["/v1/responses", "z2"]] as const) {
             const resp = await fetch(`${base}${path}`, {
                 method: "POST",
                 headers: { "content-type": "application/json", "x-bili-plugin": "pi", "x-acp-session": SID },
-                body: JSON.stringify(mbody({ v: 1, cmd: "append", anchorId: "u4", entries: [{ id: zid, msg: { role: "user", content: "x" } }] })),
+                body: JSON.stringify(mbody({ v: 1, cmd: "append", anchorRid: laneAnchor, entries: [{ id: zid, msg: { role: "user", content: "x" } }] })),
                 signal: AbortSignal.timeout(30_000),
             });
             const text = await resp.text();
             assert.equal(resp.status, 200, `x_bili_env on ${path} must be accepted by that lane (got ${resp.status}: ${text.slice(0, 200)})`);
             assert.equal(resp.headers.get("x-bili-env-fault"), null, `an accepted lane carries no fault (got ${resp.headers.get("x-bili-env-fault")})`);
-            assert.match(resp.headers.get("x-bili-ack") ?? "", /^\d+$/, `the lane acks its envelope turn (got ${resp.headers.get("x-bili-ack")})`);
+            const ack = resp.headers.get("x-bili-ack");
+            assert.match(ack ?? "", /^\d+$/, `the lane acks its envelope turn (got ${String(ack)})`);
+            laneAnchor = Number(ack);
+            await settle();
         }
+        assert.deepEqual(
+            stateElements(),
+            ["hello", "hi there", "again", "third", "split:I'll read it.", "file body", "again", "done", "and again", "logged", "split:Chunk 3 logged.", "chunk 3 indexed", "next chunk", "and one more", "x", "x"],
+            `alignment holds after the 4-lane appends (got ${JSON.stringify(stateElements())})`,
+        );
+        assertServerIds(SID, "4-lane appends");
 
         // 7b. 4-LANE FENCE — a create on the now-non-empty session is refused
         //     with envelope_create_not_first on EVERY lane, not just openai
@@ -486,13 +536,7 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
                 const h = new Map([...resp.headers].map(([k, v]) => [k.toLowerCase(), v]));
                 return { status: resp.status, header: (n) => h.get(n) ?? null };
             };
-            const elements2 = (): string[] => {
-                const db = new DatabaseSync(dbPath, { readOnly: true });
-                try {
-                    return (db.prepare("SELECT msgid FROM egress_state WHERE session_id = ? AND direction = 'req' ORDER BY rid").all(SID2) as { msgid: string }[])
-                        .map((r) => r.msgid).filter((m) => m !== "egress-system");
-                } finally { db.close(); }
-            };
+            const elements2 = (): string[] => stateElements(SID2);
             const storedBase2 = (): number | null => {
                 const db = new DatabaseSync(dbPath, { readOnly: true });
                 try {
@@ -508,17 +552,18 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
             assert.equal(r10a.status, 200, `the bootstrap handshake must 200 (got ${r10a.status})`);
             assert.match(r10a.header("x-bili-ack") ?? "", /^\d+$/, "the resolved create acks");
             await settle();
-            assert.deepEqual(elements2(), ["r1"], "the resolved create recorded the branch");
+            assert.deepEqual(elements2(), ["hello"], "the resolved create recorded the branch");
             const baseAfter1 = Number(r10a.header("x-bili-ack") ?? "0");
             assert.ok(baseAfter1 > 0, "the ack carries the base rid");
             assert.equal(storedBase2(), baseAfter1, "①: the ack PERSISTED the base on sessions.egress_base_rid");
 
             // 10b. PROCESS 1, turn 2 — a normal append advances the ledger and
             //      the stored base.
-            const r10b = await post2({ v: 1, cmd: "append", anchorId: "r1", entries: [entry("a1", "assistant", "hi there")] });
+            const r10b = await post2({ v: 1, cmd: "append", anchorRid: Number(r10a.header("x-bili-ack") ?? "0"), entries: [entry("a1", "assistant", "hi there")] });
             assert.equal(r10b.status, 200, `the append must 200 (got ${r10b.status})`);
             await settle();
-            assert.deepEqual(elements2(), ["r1", "a1"], "the append recorded its tail");
+            assert.deepEqual(elements2(), ["hello", "hi there"], "the append recorded its tail");
+            assertServerIds(SID2, "restart append");
             const baseAfter2 = Number(r10b.header("x-bili-ack") ?? "0");
             assert.ok(baseAfter2 > baseAfter1, "the stored base advanced with the ack");
             assert.equal(storedBase2(), baseAfter2, "①: every ack re-persists the base");
@@ -534,7 +579,7 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
             assert.equal(r10c.status, 200, `the restart handshake must resolve, not fence (got ${r10c.status})`);
             assert.match(r10c.header("x-bili-ack") ?? "", /^\d+$/, "the resolved append acks the boundary");
             await settle();
-            assert.deepEqual(elements2(), ["r1", "a1", "u2"], "③: the restart appended exactly the remainder past the stored base");
+            assert.deepEqual(elements2(), ["hello", "hi there", "again"], "③: the restart appended exactly the remainder past the stored base");
             assert.equal(storedBase2(), Number(r10c.header("x-bili-ack") ?? "0"), "the resolved ack advanced the stored base");
 
             // 10d. ACK-LOSS IDEMPOTENCE — the restart client retries with the
@@ -546,17 +591,20 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
             assert.equal(r10d.status, 200, `the idempotent retry must 200 (got ${r10d.status})`);
             assert.equal(r10d.header("x-bili-ack"), r10c.header("x-bili-ack"), "the retry re-acks the SAME boundary");
             await settle();
-            assert.deepEqual(elements2(), ["r1", "a1", "u2"], "the idempotent retry recorded nothing new");
+            assert.deepEqual(elements2(), ["hello", "hi there", "again"], "the idempotent retry recorded nothing new");
 
-            // 10e. FORK/STALE DIVERGENCE — a client whose branch does NOT
-            //      start with the recorded prefix (forked history, stale
-            //      process) is fenced hard: 400 envelope_base_mismatch, the
-            //      ledger untouched (never silently re-converged).
-            const r10e = await post2({ v: 1, cmd: "base", entries: [entry("r1", "user", "hello"), entry("wrong", "assistant", "no"), entry("u3", "user", "x")] });
+            // 10e. FORK/STALE DIVERGENCE — a client whose branch has fewer
+            //      id-runs than the recorded prefix (a forked/compacted
+            //      history) is fenced hard: 400 envelope_base_mismatch, the
+            //      ledger untouched (never silently re-converged). #8804:
+            //      server-issued rows carry msgid "", so a same-shape branch
+            //      differing only in client ids is indistinguishable; the
+            //      fence enforces the run shape/count against the prefix.
+            const r10e = await post2({ v: 1, cmd: "base", entries: [entry("r1", "user", "hello"), entry("u3", "user", "x")] });
             assert.equal(r10e.status, 400, `a diverged handshake must 400 (got ${r10e.status})`);
             assert.equal(r10e.header("x-bili-env-fault"), "envelope_base_mismatch");
             await settle();
-            assert.deepEqual(elements2(), ["r1", "a1", "u2"], "the diverged handshake recorded nothing");
+            assert.deepEqual(elements2(), ["hello", "hi there", "again"], "the diverged handshake recorded nothing");
         }
     } finally {
         const closeQuiet = async (s: http.Server): Promise<void> => {

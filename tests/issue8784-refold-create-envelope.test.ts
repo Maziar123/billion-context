@@ -14,8 +14,8 @@
 // This file pins the contract end-to-end on the openai lane (the lane the
 // envelope e2e + recordEgressTurn path is proven on): a create-envelope
 // session whose first turn is oversized gets rescued IN-REQUEST — the re-sent
-// body carries the fold summary AND the client's own entry ids (the envelope
-// was re-injected, not re-derived to h_ hashes), and the client sees 200.
+// body carries the fold summary under the server-issued row identity (the
+// envelope was re-injected, not re-derived to h_ hashes), and the client sees 200.
 
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -188,10 +188,11 @@ test("e2e #8784: an oversized create-envelope turn is refolded in-request — en
             assert.equal(await race(store!.afterNextFlush(SID), 10_000), true, "flush settled");
         };
         const dbPath = join(dir, "sessions", "index.db");
-        const stateMsgids = (): string[] => {
+        type StateRow = { rid: number; msgid: string; direction: string; bytes: string };
+        const stateRows = (): StateRow[] => {
             const db = new DatabaseSync(dbPath, { readOnly: true });
             try {
-                return (db.prepare("SELECT msgid FROM egress_state WHERE session_id = ? ORDER BY rid").all(SID) as { msgid: string }[]).map((r) => r.msgid);
+                return db.prepare("SELECT rid, msgid, direction, bytes FROM egress_state WHERE session_id = ? ORDER BY rid").all(SID) as StateRow[];
             } finally {
                 db.close();
             }
@@ -218,16 +219,25 @@ test("e2e #8784: an oversized create-envelope turn is refolded in-request — en
         assert.ok(lastStreamed !== undefined, "a streamed re-send was captured");
         assert.ok(lastStreamed!.includes(SUMMARY_TEXT), "the re-sent body carries the fold summary");
 
-        // The envelope was re-injected on the re-prepare: the ledger holds the
-        // CLIENT's entry ids, never hash-derived h_ ids. The fold (window 8192 is
-        // tight) merges most of the branch into summary carriers, so we assert the
-        // identity channel survived — at least one client entry id is still in the
-        // ledger and NO h_ hash id ever appeared (the pre-fix re-run lost the
-        // envelope and faulted on the missing client id channel instead).
+        // The envelope was re-injected on the re-prepare. #8804: row identity is
+        // the server-issued rid (msgid demoted to ""), so the identity proof is
+        // that request rows survive with server r<rid> bytes ids and no kernel
+        // h_ hash ever lands. The fold (window 8192 is tight) merges most of the
+        // branch into summary carriers, so at least one client-branch request
+        // row must remain beside them (the pre-fix re-run lost the envelope and
+        // faulted on the missing client id channel instead).
         await settle();
-        const ids = stateMsgids();
-        assert.ok(!ids.some((m) => m.startsWith("h_")), `a re-injected-envelope session has no hash ids (got ${JSON.stringify(ids)})`);
-        assert.ok(bigCreateEntries().some((e) => ids.includes(e.id)), `the ledger holds at least one client entry id after the refold (got ${JSON.stringify(ids)})`);
+        const rows = stateRows();
+        const ids = rows.map((r) => r.msgid);
+        assert.ok(!rows.some((r) => r.msgid.startsWith("h_")), `a re-injected-envelope session has no hash ids in msgid (got ${JSON.stringify(ids)})`);
+        const branchRows = rows.filter((r) => r.direction === "req" && r.msgid !== "egress-system" && !r.msgid.startsWith("acp_summary_"));
+        assert.ok(branchRows.length > 0, `the ledger holds client-branch request rows after the refold (got ${JSON.stringify(ids)})`);
+        for (const row of branchRows) {
+            const core = JSON.parse(row.bytes) as { id?: string };
+            const coreId = String(core.id ?? "");
+            assert.match(coreId, /^r\d+(?:#p\d+)?$/, `request row rid ${row.rid} carries a server-issued rid, not an h_ hash (got ${coreId})`);
+        }
+        const beforeFence = rows.map((r) => `${r.rid}:${r.msgid}:${r.direction}:${r.bytes}`);
 
         // REVERSE GUARD (the fix threads isReprepare, which skips the create
         // fence — prove that skip stays a SERVER-side re-prepare privilege). The
@@ -238,8 +248,9 @@ test("e2e #8784: an oversized create-envelope turn is refolded in-request — en
         assert.equal(r2.status, 400, `a client create on the now-spent ledger must stay fenced (got ${r2.status}: ${r2.body.slice(0, 200)})`);
         assert.equal(r2.header("x-bili-env-fault"), "envelope_create_not_first", `the create fence still fires for a genuine client re-send (body=${r2.body.slice(0, 300)})`);
         await settle();
-        const ids2 = stateMsgids();
-        assert.ok(!ids2.includes("z1"), `the fenced re-seed records nothing (got ${JSON.stringify(ids2)})`);
+        const rows2 = stateRows();
+        assert.deepEqual(rows2.map((r) => `${r.rid}:${r.msgid}:${r.direction}:${r.bytes}`), beforeFence, "the fenced re-seed records nothing");
+        assert.ok(!rows2.some((r) => r.bytes.includes("re-seed attempt")), "the fenced re-seed content never reaches the ledger");
     } finally {
         if (srv) {
             srv.close();

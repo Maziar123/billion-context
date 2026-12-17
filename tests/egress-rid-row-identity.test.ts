@@ -413,7 +413,7 @@ test("end-to-end: an incremental client (untagged, new rows only) enters as I; e
     assert.equal(added.direction, "req");
 });
 
-test("end-to-end armed: a tagged collision-group resend that drops a part — the rank guard keeps rid-first out of freeze's arrival pairing; no 500, the retired part leaves via the suffix-run D, the next turn converges (review F1)", () => {
+test("end-to-end armed: a tagged collision-group resend that drops a part — byte-identical survivors keep their rids, the retired middle leaves via a single D, the next turn converges (review F1)", () => {
     const st = openStore();
     const sid = "s-armed-rank";
     // turn 1: ONE split message, three parts (m1 / m1#p1 / m1#p2 → element
@@ -427,15 +427,10 @@ test("end-to-end armed: a tagged collision-group resend that drops a part — th
     ]);
     const seqAfterT1 = (dbOf(st).prepare("SELECT COALESCE(MAX(op_seq),0) AS mx FROM egress_flow WHERE session_id = ?").get(sid) as { mx: number }).mx;
     // turn 2 (ARMED — the client's lane): resend the survivors WITH their
-    // tags but DROP the middle part. Freeze pairs a collision group by
-    // ARRIVAL order: the second arrival pairs with the ledger's SECOND row
-    // (rid 2) and is frozen to its bytes. The rid-3 declaration sits at
-    // occurrence rank 1 while the rid-3 row sits at prev rank 2 — the rank
-    // guard drops the binding, so rid-first never disagrees with freeze and
-    // no U op is born (a non-system U on an armed turn is a 500 — the exact
-    // divergence review F1 reproduced pre-guard). The structural passes pair
-    // exactly as freeze did; the retired part leaves via the suffix-run D
-    // (armed-legal).
+    // tags but DROP the middle part. The ledger freeze is retired (#8767 ②):
+    // byte-identical PASS1 keeps rid 1 (m1) and rid 3 (m1#p2) on their own
+    // rids; the dropped middle row rid 2 is unmatched and leaves via a
+    // single suffix-run D (armed-legal). No U op is born.
     turn(st, sid, [
         M("m1", TAG(1) + "AAA", "assistant"),
         M("m1#p2", TAG(3) + "CCC", "assistant"),
@@ -443,17 +438,16 @@ test("end-to-end armed: a tagged collision-group resend that drops a part — th
     const flows = dbOf(st)
         .prepare("SELECT row_type, rid, payload FROM egress_flow WHERE session_id = ? AND op_seq > ? ORDER BY op_seq")
         .all(sid, seqAfterT1) as Array<{ row_type: string; rid: number | null; payload: string }>;
-    assert.ok(!flows.some((r) => r.row_type === "U"), `no U op — the rank guard kept rid-first out of freeze's pairing, got ${JSON.stringify(flows)}`);
+    assert.ok(!flows.some((r) => r.row_type === "U"), `no U op — byte-identical survivors keep their rids, got ${JSON.stringify(flows)}`);
     assert.ok(!flows.some((r) => r.row_type === "I"), "no I op — nothing re-enters; the survivors kept their rids");
     const dRows = dbOf(st)
         .prepare("SELECT payload FROM egress_flow WHERE session_id = ? AND row_type = 'D' ORDER BY op_seq")
         .all(sid) as Array<{ payload: string }>;
     assert.equal(dRows.length, 1, `exactly one D, got ${JSON.stringify(dRows)}`);
-    assert.deepEqual(JSON.parse(dRows[0]!.payload), { start: 3, end: 3 }, "the retired part leaves via the suffix-run D");
+    assert.deepEqual(JSON.parse(dRows[0]!.payload), { start: 2, end: 2 }, "the retired middle part leaves via the suffix-run D");
     const states = stateRows(st, sid);
-    assert.deepEqual(states.map((r) => r.rid), [0, 1, 2], "the ledger keeps the system carrier + the two surviving rids");
-    // turn 3: the same conversation again — the freeze's arrival pairing and
-    // the structural passes now AGREE; zero ops (converged).
+    assert.deepEqual(states.map((r) => r.rid), [0, 1, 3], "the ledger keeps the system carrier + the two surviving rids");
+    // turn 3: the same conversation again — zero ops (converged).
     const before = flowRows(st, sid).length;
     turn(st, sid, [
         M("m1", TAG(1) + "AAA", "assistant"),

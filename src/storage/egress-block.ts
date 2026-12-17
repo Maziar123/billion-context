@@ -433,7 +433,12 @@ export function rebuildEgressKstateOverlay(
                     parsed.contentType === "tool-result" ||
                     parsed.role === "tool" ||
                     (Array.isArray(parsed.tool_calls) && parsed.tool_calls.length > 0));
-            if (hostSession && !isToolForm) continue; // capture reply row — not citable
+            // #8774: a row recorded from the server capture path carries
+            // direction "res" (req/res is the stored source bit). Under
+            // server-issued row identity every row has msgid "" so the host
+            // heuristic alone no longer sees the host session; direction
+            // still excludes the reply row from the citation space.
+            if ((hostSession || row.direction === "res") && !isToolForm) continue; // capture reply row — not citable
             idKey = parsed != null && typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : undefined;
         }
         if (idKey === undefined || idKey === EGRESS_SYSTEM_MSGID) continue;

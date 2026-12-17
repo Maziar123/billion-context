@@ -286,11 +286,16 @@ function withOcConfig(t: import("node:test").TestContext, initial: OcMcpCfg): { 
     const prevXdg = process.env.XDG_CONFIG_HOME;
     const prevState = process.env.XDG_STATE_HOME;
     const prevOpen = process.env.OPENCODE_CONFIG;
+    const prevBin = process.env.BILI_CLIENT_BIN;
     delete process.env.OPENCODE_CONFIG;
     const xdg = tempDir("bili-oc-mcp-");
     const state = tempDir("bili-oc-mcp-state-");
     process.env.XDG_CONFIG_HOME = xdg;
     process.env.XDG_STATE_HOME = state;
+    const bin = path.join(xdg, "fake-opencode");
+    fs.writeFileSync(bin, "#!/bin/sh\necho 'opencode 1.15.0'\n");
+    fs.chmodSync(bin, 0o755);
+    process.env.BILI_CLIENT_BIN = bin;
     t.after(() => {
         if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
         else process.env.XDG_CONFIG_HOME = prevXdg;
@@ -298,6 +303,8 @@ function withOcConfig(t: import("node:test").TestContext, initial: OcMcpCfg): { 
         else process.env.XDG_STATE_HOME = prevState;
         if (prevOpen === undefined) delete process.env.OPENCODE_CONFIG;
         else process.env.OPENCODE_CONFIG = prevOpen;
+        if (prevBin === undefined) delete process.env.BILI_CLIENT_BIN;
+        else process.env.BILI_CLIENT_BIN = prevBin;
         rmrf(xdg);
         rmrf(state);
     });

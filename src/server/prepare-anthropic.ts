@@ -453,6 +453,14 @@ export async function prepareAnthropic(
         // discriminator — maybeSnapshotView returns the SAME array when idle),
         // so the judged baseline is the rendered transcript, not the inbound.
         judgeBaseline = renderMsgs !== msgs ? renderMsgs : undefined;
+        // #8781: with the egress plane on, the kernel refs and the snapshot/fold
+        // bookkeeping must share the server-issued r<rid> ids. The client's raw
+        // h_ ids cannot resolve through messageRefs (fork would 409), and fold
+        // reconciliation against the pre-stamp view loses every anchor.
+        if (egressPlaneGateOn() && renderMsgs !== msgs) {
+            msgs = renderMsgs;
+            originalMessages = msgs;
+        }
         // #1320: signature-only thinking blocks bill restored thinking tokens upstream
         // but project as empty text locally — attribute the provider-vs-local residual
         // to them so every meter sees the billed context (metering-only, wire untouched).
@@ -505,7 +513,7 @@ export async function prepareAnthropic(
         // BEFORE absorb (ID-reference wins over distill); armed policy is
         // stamped per-request — strip `ccr` from the loop config when disarmed
         // (plugin mode / no tool channel) so placeholders never hit the wire.
-        const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneGateOn() });
+        const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneGateOn() && getStore().egressOpLogStore() != null });
         // #2432/#2658: dsh desktop's native compaction can LAND without ever
         // transiting bili — its summarizer calls ctx.llm.stream() directly and
         // manual /compact / idle-session paths have no ALS attribution, so the

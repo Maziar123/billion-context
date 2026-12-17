@@ -132,8 +132,9 @@ async function turn(base: string, convId: string, messages: unknown[], ids?: str
 
 async function snapshot(origin: string, convId: string): Promise<Snap> {
     const res = await fetch(`${origin}/__bili/plugin/snapshot?conversationId=${convId}`);
-    assert.equal(res.status, 200, `snapshot ${convId}: ${res.status}`);
-    return (await res.json()) as Snap;
+    const text = await res.text();
+    assert.equal(res.status, 200, `snapshot ${convId}: ${res.status} ${text.slice(0, 400)}`);
+    return JSON.parse(text) as Snap;
 }
 
 async function postFork(origin: string, body: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
@@ -155,8 +156,9 @@ type FullSnap = Snap & { messages: Array<{ rawId: string; ref: string | null; ro
  *  actually holds (that is what its next request re-sends). */
 async function snapshotFull(origin: string, convId: string): Promise<FullSnap> {
     const res = await fetch(`${origin}/__bili/plugin/snapshot?conversationId=${convId}`);
-    assert.equal(res.status, 200, `snapshot ${convId}: ${res.status}`);
-    const snap = (await res.json()) as FullSnap;
+    const text = await res.text();
+    assert.equal(res.status, 200, `snapshot ${convId}: ${res.status} ${text.slice(0, 400)}`);
+    const snap = JSON.parse(text) as FullSnap;
     assert(Array.isArray(snap.messages) && snap.messages.length === snap.orderedMessages.length, "per-message rows present");
     return snap;
 }
@@ -249,12 +251,13 @@ test("#7658 T2: mid-history fork — child's first turn converges one D-run, rid
         assert(ustore, "unified egress op-log store present");
         const parentView = ustore.egressStateView("p2");
         const parentHighWater = Math.max(...parentView.map((r) => r.rid!));
-        // view index 0 is the system row; the 3-cell prefix is indices 1-3
-        // (p2-id-0..2), so the dropped tail starts at index 4. The tail's
-        // trailing "" row is the parent's capture-time reply (#8751) — the
-        // child mints its OWN capture row too, so msgid "" is ambiguous now;
-        // the "dropped tail not live" check covers the host-msgid cells.
-        const tailMsgids = new Set(parentView.slice(4).map((r) => r.msgid).filter((m) => m !== ""));
+        // View index 0 is the system row; the 3-cell prefix is indices 1-3.
+        // Under server-issued row identity (#8804) every conversation row has
+        // msgid "" — identity is the rid, so the dropped tail is checked by
+        // its parent rids instead of host msgids.
+        const parentReq = parentView.filter((r) => r.type !== "system" && r.direction !== "res");
+        const parentPrefixRids = parentReq.slice(0, 3).map((r) => r.rid);
+        const droppedTailRids = new Set(parentReq.slice(3).map((r) => r.rid));
 
         const snap = await snapshot(h.origin, "p2");
         assert.equal(snap.orderedMessages.length, 5);
@@ -280,16 +283,19 @@ test("#7658 T2: mid-history fork — child's first turn converges one D-run, rid
         await turn(h.base, "c2", childMsgs, childIds);
 
         const childView = ustore.egressStateView("c2");
-        const childMsgids = new Set(childView.map((r) => r.msgid));
-        for (const t of tailMsgids) assert(!childMsgids.has(t), `dropped parent tail msgid ${t} must not be live in the child`);
-        // #8751: the child's view also carries its own capture-time reply row
-        // (msgid=""), so it is system + 3-cell prefix + 1 new tail cell + 1
-        // captured reply.
+        for (const r of childView) {
+            if (r.type === "system") assert.equal(r.msgid, "egress-system");
+            else assert.equal(r.msgid, "", "server-issued row identity carries no host msgid");
+        }
         assert.equal(childView.length, 6, "child view = system + 3-cell prefix + 1 new tail cell + 1 captured reply");
-        assert(childMsgids.has("c2-new-0"), "the fresh tail cell rides its host id");
-        const nums = childView.map((r) => r.rid!).sort((a, b) => a - b);
-        for (const n of nums.slice(0, 3)) assert(n <= parentHighWater, `prefix numbers are inherited, not re-issued (${n})`);
-        const fresh = nums[nums.length - 1]!;
+        const childReq = childView.filter((r) => r.type !== "system" && r.direction !== "res");
+        assert.equal(childReq.length, 4, "child request rows = inherited prefix + fresh tail");
+        for (const r of childReq) assert(!droppedTailRids.has(r.rid), `dropped parent tail rid ${r.rid} must not be live in the child`);
+        assert.deepEqual(childReq.slice(0, 3).map((r) => r.rid), parentPrefixRids, "prefix rids are inherited, not re-issued");
+        const freshTail = childReq[3]!;
+        assert.ok(freshTail.bytes.includes("message-6"), "the fresh tail cell carries the new message");
+        assert.equal((JSON.parse(freshTail.bytes) as { id: string }).id, `r${freshTail.rid}`, "the fresh tail cell rides its server-issued rid");
+        const fresh = freshTail.rid!;
         assert(fresh > parentHighWater, `new tail number ${fresh} continues strictly above the parent high water ${parentHighWater}`);
 
         // Parent isolation: the child's D-run must not touch the parent flow.
@@ -303,9 +309,13 @@ test("#7658 T2: mid-history fork — child's first turn converges one D-run, rid
         // asserted on the log itself, not on captured strings.
         await turn(h.base, "c2", [...childMsgs, m("assistant", 7)], [...childIds, "c2-new-1"]);
         const childView2 = ustore.egressStateView("c2");
-        const num2 = childView2.find((r) => r.msgid === "c2-new-1")?.rid;
+        const childReq2 = childView2.filter((r) => r.type !== "system" && r.direction !== "res");
         assert.equal(childView2.length, 7, "second turn adds one cell + captures its reply");
-        assert.equal(num2, fresh + 1, `the second tail cell takes the next number (${num2} after ${fresh})`);
+        assert.equal(childReq2.length, 5, "second turn adds one request cell");
+        const added = childReq2[childReq2.length - 1]!;
+        assert.ok(added.bytes.includes("message-7"), "the second tail cell carries the assistant message");
+        const highWaterAfterFirst = Math.max(...childView.map((r) => r.rid!));
+        assert.equal(added.rid, highWaterAfterFirst + 1, `the second tail cell takes the next number (${added.rid} after ${highWaterAfterFirst})`);
     } finally {
         await h.close(h.store);
     }
@@ -426,13 +436,17 @@ test("#7658 T5: fork-then-compress — the child's client-side fold books correc
         await settle(h.store, "c5");
 
         const childView = ustore.egressStateView("c5");
-        const liveIds = new Set(childView.map((r) => r.msgid));
-        assert.ok(liveIds.has("c5-new-0"), "the fresh cell is live");
-        assert.ok(liveIds.has("p5-id-0") && liveIds.has("p5-id-4"), "the uncovered head/tail cells survive the fold");
-        const summaryRow = childView.find((r) => r.bytes.includes(T5_SUMMARY));
+        const childReq = childView.filter((r) => r.type !== "system" && r.direction !== "res");
+        assert(childReq.some((r) => r.bytes.includes("message-6")), "the fresh cell is live");
+        const parentReq = parentView.filter((r) => r.type !== "system" && r.direction !== "res");
+        const headRid = parentReq[0]!.rid;
+        const tailRid = parentReq[parentReq.length - 1]!.rid;
+        assert(childReq.some((r) => r.rid === headRid) && childReq.some((r) => r.rid === tailRid), "the uncovered head/tail cells survive the fold");
+        const summaryRow = childReq.find((r) => r.bytes.includes(T5_SUMMARY));
         assert(summaryRow, "the fold summary rides its own flow row");
         assert(summaryRow!.rid! > parentHighWater, `summary number ${summaryRow!.rid} continues above the parent high water ${parentHighWater}`);
-        for (const id of ["p5-id-1", "p5-id-2", "p5-id-3"]) assert(!liveIds.has(id), `covered cell ${id} must be retired from the child flow`);
+        const coveredRids = parentReq.slice(1, 4).map((r) => r.rid);
+        for (const rid of coveredRids) assert(!childView.some((r) => r.rid === rid), `covered cell rid ${rid} must be retired from the child flow`);
 
         // 7773: the flow is a raw append-only dump — the fold's D ops stay in
         // it, and it is the STATE plane that is materialized (covered rows
@@ -450,7 +464,7 @@ test("#7658 T5: fork-then-compress — the child's client-side fold books correc
         await turn(h.base, "c5", [...childMsgs, m("assistant", 7)], [...childIds, "c5-new-1"]);
         await settle(h.store, "c5");
         const childView2 = ustore.egressStateView("c5");
-        const row2 = childView2.find((r) => r.msgid === "c5-new-1");
+        const row2 = childView2.find((r) => r.type !== "system" && r.direction !== "res" && r.bytes.includes("message-7"));
         assert(row2, "the second turn cell landed");
         const preTurn2Max = Math.max(...childView.map((r) => r.rid!));
         assert.equal(row2!.rid, preTurn2Max + 1, `the second cell takes the next flow number (${row2!.rid} after ${preTurn2Max})`);
@@ -517,7 +531,8 @@ test("#7658 T6: real client adoption — tryForkAdoption (the #2399 client half)
         // egress numbers are the same space now, so the kernel mints
         // highWater+1 (or the dense fallback does). The op_seq count
         // (before) is a different sequence and no longer predicts it.
-        assert.equal(v2.find((r) => r.msgid === "c6-new-0")?.rid, inheritedMax + 1, `served from its own flow: one new number above the inherited high water ${inheritedMax}, no downgrade (op_seq at fork was ${before})`);
+        const adoptedNewCell = v2.find((r) => r.type !== "system" && r.direction !== "res" && r.bytes.includes("message-6"));
+        assert.equal(adoptedNewCell?.rid, inheritedMax + 1, `served from its own flow: one new number above the inherited high water ${inheritedMax}, no downgrade (op_seq at fork was ${before})`);
     } finally {
         await h.close(h.store);
     }
@@ -593,16 +608,21 @@ test("#7658 T7: compression blocks fork, and both sides keep folding independent
         await turn(h.base, "p7", parentMsgs, parentIds);
         await settle(h.store, "p7");
         const p7AfterFold = ustore.egressStateView("p7");
-        const p7Live = new Set(p7AfterFold.map((r) => r.msgid));
-        for (const gone of ["p7-id-1", "p7-id-2", "p7-id-3"]) assert(!p7Live.has(gone), `parent covered cell ${gone} retired by its own fold`);
-        assert(p7Live.has("p7-fold-0") && p7Live.has("p7-new-0") && p7Live.has("p7-id-0") && p7Live.has("p7-id-4"), "head/fold/tail/new cells all live in the parent flow");
+        const p7Req = p7AfterFold.filter((r) => r.type !== "system" && r.direction !== "res");
+        const p7Covered = new Set(snap0.orderedMessages.slice(1, 4).map((o) => Number(o.rawId.replace(/^r/, ""))));
+        for (const rid of p7Covered) assert(!p7AfterFold.some((r) => r.rid === rid), `parent covered cell rid ${rid} retired by its own fold`);
+        const p7FoldRow = p7Req.find((r) => r.bytes.includes(P7_SUMMARY));
+        const p7NewRow = p7Req.find((r) => r.bytes.includes("message-6"));
+        const p7HeadRid = Number(snap0.orderedMessages[0]!.rawId.replace(/^r/, ""));
+        const p7TailRid = Number(snap0.orderedMessages[4]!.rawId.replace(/^r/, ""));
+        assert(p7FoldRow && p7NewRow && p7Req.some((r) => r.rid === p7HeadRid) && p7Req.some((r) => r.rid === p7TailRid), "head/fold/tail/new cells all live in the parent flow");
         // The parent's fold turn (its first egress turn since the /tool call
         // created b1) booked b1 into the PARENT's ledger - and only there.
         const p7LedgerAfterFold = (await rawBlockRows(h.dir, "p7", "egress_block_flow")) as Array<{ row_type: string; block_id: string }>;
         assert(p7LedgerAfterFold.some((r) => r.row_type === "I" && r.block_id === "b1"), "the parent's fold turn books b1 into its block ledger");
         assert.deepEqual(await rawBlockRows(h.dir, "c7", "egress_block_flow"), c7Ledger, "the child ledger is untouched by the parent's fold");
         const c7WatermarkAtFork = Math.max(...c7BeforeFold.map((r) => r.rid!));
-        const p7FoldNum = p7AfterFold.find((r) => r.msgid === "p7-fold-0")?.rid;
+        const p7FoldNum = p7FoldRow?.rid;
         assert(p7FoldNum !== undefined && p7FoldNum > c7WatermarkAtFork, `the post-fork parent summary takes a fresh number above the fork watermark (${p7FoldNum} > ${c7WatermarkAtFork})`);
         // 新会话不受原会话影响: the child is byte-for-byte the fork-time copy.
         assert.deepEqual(ustore.egressStateView("c7"), c7BeforeFold, "the parent's post-fork fold must not touch the child flow");
@@ -621,10 +641,12 @@ test("#7658 T7: compression blocks fork, and both sides keep folding independent
         await turn(h.base, "c7", childMsgs, ["p7-id-0", "c7-fold-0", "p7-id-4", "c7-new-0"]);
         await settle(h.store, "c7");
         const c7AfterFold = ustore.egressStateView("c7");
-        const c7Live = new Set(c7AfterFold.map((r) => r.msgid));
-        for (const gone of ["p7-id-1", "p7-id-2", "p7-id-3"]) assert(!c7Live.has(gone), `child covered cell ${gone} retired by its own fold`);
-        assert(c7Live.has("c7-fold-0") && c7Live.has("c7-new-0"), "the child's fold and fresh cell book in its own flow");
-        const c7NewNum = c7AfterFold.find((r) => r.msgid === "c7-new-0")?.rid;
+        const c7Req = c7AfterFold.filter((r) => r.type !== "system" && r.direction !== "res");
+        for (const rid of p7Covered) assert(!c7AfterFold.some((r) => r.rid === rid), `child covered cell rid ${rid} retired by its own fold`);
+        const c7FoldRow = c7Req.find((r) => r.bytes.includes(C7_SUMMARY));
+        const c7NewRow = c7Req.find((r) => r.bytes.includes("message-6"));
+        assert(c7FoldRow && c7NewRow, "the child's fold and fresh cell book in its own flow");
+        const c7NewNum = c7NewRow?.rid;
         assert(c7NewNum !== undefined && c7NewNum > c7WatermarkAtFork, `the child's fresh cell continues above the inherited watermark (${c7NewNum} > ${c7WatermarkAtFork})`);
         assert.deepEqual(ustore.egressStateView("p7"), p7FlowBeforeChildFold, "the child's fold must not touch the parent flow");
         assert(!peekSession("p7")!.state.blocks.some((b) => b.blockId === "b2"), "the child's own block b2 never leaks into the parent's block set");
@@ -665,8 +687,8 @@ test("#7658 T8: fork-after-fork — the grandchild inherits the whole chain", as
         await turn(h.base, "p8", p8Msgs, p8Ids);
         await settle(h.store, "p8");
         const p8View = ustore.egressStateView("p8");
-        const p8Live = new Set(p8View.map((r) => r.msgid));
-        assert(p8Live.has("p8-fold-0") && p8Live.has("p8-new-0"), "p8's fold booked in its own flow");
+        const p8Req = p8View.filter((r) => r.type !== "system" && r.direction !== "res");
+        assert(p8Req.some((r) => r.bytes.includes(P8_SUMMARY)) && p8Req.some((r) => r.bytes.includes("message-6")), "p8's fold booked in its own flow");
 
         // p8 → c8: fork the FOLDED state. The compressed content (the
         // summary row) is copied verbatim; the kernel block b1 is NOT
@@ -690,7 +712,8 @@ test("#7658 T8: fork-after-fork — the grandchild inherits the whole chain", as
         await turn(h.base, "c8", c8Msgs, [...p8Ids, "c8-new-0"]);
         await settle(h.store, "c8");
         const c8View = ustore.egressStateView("c8");
-        assert.equal(c8View.find((r) => r.msgid === "c8-new-0")?.rid, Math.max(...p8View.map((r) => r.rid!)) + 1, "c8's cell continues above the inherited number space");
+        const c8NewCell = c8View.find((r) => r.type !== "system" && r.direction !== "res" && r.bytes.includes("message-7"));
+        assert.equal(c8NewCell?.rid, Math.max(...p8View.map((r) => r.rid!)) + 1, "c8's cell continues above the inherited number space");
 
         // c8 → g8: MID-HISTORY fork (prefix = first 3 cells).
         const snapC8 = await snapshotFull(h.origin, "c8");
@@ -720,10 +743,15 @@ test("#7658 T8: fork-after-fork — the grandchild inherits the whole chain", as
         await turn(h.base, "g8", g8Msgs, ["p8-id-0", "p8-fold-0", "p8-id-4", "g8-new-0"]);
         await settle(h.store, "g8");
         const g8View = ustore.egressStateView("g8");
-        const g8Live = new Set(g8View.map((r) => r.msgid));
-        for (const gone of ["p8-new-0", "c8-new-0"]) assert(!g8Live.has(gone), `tail cell ${gone} retired from g8 by the mid-history fork D-run`);
-        const c8NumHighWater = Math.max(...c8ViewAtG8Fork.map((r) => r.rid!));
-        assert.equal(g8View.find((r) => r.msgid === "g8-new-0")?.rid, c8NumHighWater + 1, "g8's fresh cell continues strictly above c8's number high water at its fork time");
+        const c8ReqBeforeG8 = c8ViewAtG8Fork.filter((r) => r.type !== "system" && r.direction !== "res");
+        const g8Req = g8View.filter((r) => r.type !== "system" && r.direction !== "res");
+        assert.equal(g8Req.length, 4, "g8 keeps the inherited four request cells");
+        const c8DroppedTail = c8ReqBeforeG8.find((r) => r.bytes.includes("message-7"));
+        assert(c8DroppedTail, "c8's tail cell is present before the g8 turn");
+        assert(!g8View.some((r) => r.rid === c8DroppedTail!.rid), `tail cell rid ${c8DroppedTail!.rid} retired from g8 by the mid-history fork D-run`);
+        for (const keep of c8ReqBeforeG8.filter((r) => r !== c8DroppedTail)) {
+            assert(g8Req.some((r) => r.rid === keep.rid), `inherited cell rid ${keep.rid} preserved in g8`);
+        }
         // Both ancestors untouched by the grandchild.
         assert.deepEqual(ustore.egressStateView("c8"), c8ViewAtG8Fork, "c8 untouched by g8's turn");
         assert.deepEqual(ustore.egressStateView("p8"), p8View, "p8 untouched by its descendants' turns");
@@ -784,8 +812,9 @@ test("#7658 T9: the egress BLOCK LEDGER is written on the egress record path (th
         const sidecar = iRow!["kstate_json"];
         assert(typeof sidecar === "string" && sidecar.length > 0, "the kstate residual sidecar rides the row");
         JSON.parse(sidecar as string);
-        assert.equal(payload["startMsgid"], "p9-id-1", "coverage start msgid");
-        assert.equal(payload["endMsgid"], "p9-id-3", "coverage end msgid");
+        const coveredRawIds = snap0.orderedMessages.slice(1, 4).map((o) => o.rawId);
+        assert.equal(payload["startMsgid"], coveredRawIds[0], "coverage start msgid (server-issued raw id)");
+        assert.equal(payload["endMsgid"], coveredRawIds[coveredRawIds.length - 1], "coverage end msgid (server-issued raw id)");
         // Replay reconstructs the block set from the ledger alone.
         const rep = h.store.egressOpLogStore()!.egressBlockReplay("p9", Number(stateRows[0]!["op_seq"]));
         assert(rep.blocks.has("b1"), "replay returns b1");
@@ -846,15 +875,17 @@ test("T10 kstate retirement: the cold egress-on load rebuilds blocks/refs/tsStam
             assert.equal(blocks.length, 1, "the folded block rebuilt from the block ledger");
             assert.equal(blocks[0]!.blockId, "b1");
             assert.equal(blocks[0]!.summary, T10_SUMMARY, "the fold summary text rides the ledger payload");
-            assert.deepEqual(blocks[0]!.effectiveMessageIds, ["p10-id-1", "p10-id-2", "p10-id-3"], "coverage msgids self-contained");
+            const coveredRawIds = snap0.orderedMessages.slice(1, 4).map((o) => o.rawId);
+            assert.deepEqual(blocks[0]!.effectiveMessageIds, coveredRawIds, "coverage msgids self-contained");
             const refs = (cold!.state as unknown as { messageRefs: { byRaw: Record<string, string> } }).messageRefs;
-            assert(refs.byRaw["p10-id-0"] !== undefined, "messageRefs rebuilt from the live flow rows");
+            const liveRawIds = snapF.orderedMessages.map((o) => o.rawId);
+            for (const rawId of liveRawIds) assert(refs.byRaw[rawId] !== undefined, `messageRefs rebuilt for live row ${rawId}`);
             const ts = cold!.state.tsStamps;
             // Renumber (2026-11-25): tsStamps derive from the LIVE view —
             // after the fold the covered cells are retired, so the four
-            // live rows (id-0, fold-0, id-4, new-0) are the expected set.
+            // live rows are the expected set.
             assert(ts !== undefined && Object.keys(ts).length === 4, "tsStamps derived for exactly the live rows (retired rows are not in the view)");
-            assert(ts!["p10-id-0"] !== undefined && ts!["p10-fold-0"] !== undefined && ts!["p10-id-4"] !== undefined && ts!["p10-new-0"] !== undefined, "the four live rows carry their first-observed ts");
+            for (const rawId of liveRawIds) assert(ts![rawId] !== undefined, `live row ${rawId} carries its first-observed ts`);
         } finally {
             store2.cancelAll();
         }

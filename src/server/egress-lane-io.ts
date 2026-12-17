@@ -51,7 +51,7 @@
 
 import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
-import { EgressConcurrentWriteError, diffEgressView, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE } from "../storage/egress-state.js";
+import { EgressConcurrentWriteError, diffEgressView, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, stripLeadingAcpTag } from "../storage/egress-state.js";
 import { assertEnvelopeRequiredForRecord, EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
@@ -447,7 +447,12 @@ export function resolveEgressAuthority(args: {
         log("info", `[${sessionId}] egress-authority: bootstrap — empty flow, client bytes recorded once (turn 1 of the op-log)`);
         return { base: base0.view, baseSeq: base0.seq, bootstrapping: true, swappedCore: null, recordCore: core };
     }
-    const base = rebuildCoreFromLog(base0.view) ?? [];
+    // #8774/#8781: capture-time reply rows (direction "res") are server-side
+    // records, not part of the client request conversation. They have no
+    // kernel ref and must never enter the swap/probe base: otherwise a
+    // captured assistant reply structurally pairs with the client's next
+    // assistant message and replaces its bytes.
+    const base = rebuildCoreFromLog(base0.view.filter((r) => r.type !== "system" && r.direction !== "res")) ?? [];
     if (base.length === 0 || !egressAuthorityProbe(base, core, sessionId, log)) {
         if (base.length > 0) {
             log("warn", `[${sessionId}] egress-authority: probe failed — flow NOT advanced this turn; legacy bytes served (re-attempts next turn)`);
@@ -467,22 +472,45 @@ export function resolveEgressAuthority(args: {
     // dsh-anthropic: every append 400'd on a two-text-part element).
     const baseKeys = biliStructKeys(base);
     const coreKeys = biliStructKeys(core);
-    const baseByKey = new Map<string, BiliMessage[]>();
-    for (let i = 0; i < base.length; i++) {
-        const k = baseKeys[i];
-        const group = baseByKey.get(k);
-        if (group) group.push(base[i]);
-        else baseByKey.set(k, [base[i]]);
-    }
-    const baseCursor = new Map<string, number>();
+    const baseTexts = base.map((m) => (typeof m.text === "string" ? stripLeadingAcpTag(m.text) : undefined));
+    const usedBase = new Set<number>();
+    // One base row pairs at most once; prefer explicit identity, then the
+    // same message without the citation tag (raw client resend), then the
+    // same slot (a frozen edit), then tool-call identity. Demoted server/hash
+    // rows never cross-pair on arrival order alone: a fresh tail must not
+    // steal a dropped tail's row.
+    const pickBase = (c: BiliMessage, i: number, k: string): number => {
+        for (let bi = 0; bi < base.length; bi++) {
+            if (usedBase.has(bi) || baseKeys[bi] !== k) continue;
+            if (base[bi]!.id === c.id) return bi;
+        }
+        const cText = typeof c.text === "string" ? stripLeadingAcpTag(c.text) : undefined;
+        if (cText !== undefined) {
+            for (let bi = 0; bi < base.length; bi++) {
+                if (usedBase.has(bi) || baseKeys[bi] !== k) continue;
+                if (baseTexts[bi] !== undefined && baseTexts[bi] === cText) return bi;
+            }
+        }
+        if (i < base.length && !usedBase.has(i) && baseKeys[i] === k) {
+            const baseId = base[i]!.id;
+            const demotedMismatch = EGRESS_R_ROOT_RE.test(baseId)
+                && (EGRESS_H_ROOT_RE.test(c.id) || EGRESS_R_ROOT_RE.test(c.id));
+            if (!demotedMismatch) return i;
+        }
+        if (k.includes("\u0000tc:")) {
+            for (let bi = 0; bi < base.length; bi++) {
+                if (!usedBase.has(bi) && baseKeys[bi] === k) return bi;
+            }
+        }
+        return -1;
+    };
     const swapped = core.map((c, i) => {
         const k = coreKeys[i];
-        const group = baseByKey.get(k);
-        if (!group) return c;
-        const occ = baseCursor.get(k) ?? 0;
-        if (occ >= group.length) return c;
-        baseCursor.set(k, occ + 1);
-        return group[occ]!;
+        if (k === undefined) return c;
+        const bi = pickBase(c, i, k);
+        if (bi === -1) return c;
+        usedBase.add(bi);
+        return base[bi]!;
     });
     log("info", `[${sessionId}] egress-authority: ${base.length} existing row(s) served from the op-log, ${Math.max(0, core.length - base.length)} fresh from the client${base0.degraded ? ` (recovered to op_seq=${base0.seq}, truncated ${base0.truncated} row(s))` : ""}`);
     return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped };

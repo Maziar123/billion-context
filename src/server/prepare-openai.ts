@@ -572,6 +572,14 @@ export async function prepareOpenai(
         // discriminator — maybeSnapshotView returns the SAME array when idle),
         // so the judged baseline is the rendered transcript, not the inbound.
         judgeBaseline = renderMsgs !== msgs ? renderMsgs : undefined;
+        // #8781: with the egress plane on, the kernel refs and the snapshot/fold
+        // bookkeeping must share the server-issued r<rid> ids. The client's raw
+        // h_ ids cannot resolve through messageRefs (fork would 409), and fold
+        // reconciliation against the pre-stamp view loses every anchor.
+        if (egressPlaneGateOn() && renderMsgs !== msgs) {
+            msgs = renderMsgs;
+            originalMessages = msgs;
+        }
         // #1001: pre-turn snapshot — processTurn below assigns fresh refs to every
         // previously-unknown id, which would make rewrite detection read 1.0.
         const knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
@@ -591,7 +599,7 @@ export async function prepareOpenai(
         const blockOps = blockOpsTools();
         const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, config, opts.compress.blockOps) && shouldInject;
         const rulesActive = rulesEnabled(config) && shouldInject;
-        const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneGateOn() });
+        const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneGateOn() && getStore().egressOpLogStore() != null });
         // #2432: dsh desktop's native compaction can LAND without ever
         // transiting bili — its summarizer calls ctx.llm.stream() directly,
         // and manual /compact / idle-session paths have no ALS attribution so

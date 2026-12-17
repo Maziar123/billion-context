@@ -1409,8 +1409,11 @@ export class MysqlBackend implements StorageBackend {
             }
             // #6785 step 7: the reaped-block journal lives in orphan_blocks
             // now (same merge semantics as the column did — incoming wins on
-            // key collision, trimmed entries survive).
-            await this.applyOrphanBlocksOn(c, sessionId, orphanContents.size > 0 ? JSON.stringify(Object.fromEntries(orphanContents)) : null);
+            // key collision, trimmed entries survive). An empty map on a
+            // re-reap must not clear previously journaled contents.
+            if (orphanContents.size > 0) {
+                await this.applyOrphanBlocksOn(c, sessionId, JSON.stringify(Object.fromEntries(orphanContents)));
+            }
         });
     }
 
