@@ -367,7 +367,7 @@ test("#535: non-http(s) manifest entries are dropped", () => {
     }
 });
 
-test("#535/#851: session_before_compact cancels only auto compaction under bili launch", async () => {
+test("#535/#851: pi cancels only auto compaction; omp leaves native compaction host-owned", async () => {
     const prevProxy = process.env.BILLION_CONTEXT_PROXY;
     process.env.BILLION_CONTEXT_PROXY = "http://127.0.0.1:8787";
     try {
@@ -380,24 +380,13 @@ test("#535/#851: session_before_compact cancels only auto compaction under bili 
         assert.equal(await handler({ reason: "manual" }, undefined), undefined, "manual /compact stays user-owned");
         assert.equal(await handler({ reason: "startup" }, undefined), undefined, "unknown reason → not cancelled");
 
-        // omp: the hook event carries no reason field, so the plugin tracks
-        // the auto_compaction_start announcement instead — only announced
-        // (auto) passes are cancelled, manual stays user-owned (#851).
+        // omp native compaction is supported (auto, including automatic handoff,
+        // and manual): the extension registers no cancellation hooks or trackers.
         const omp = makeFakePi();
         createBiliPlugin("omp")(omp as never);
-        const ompHandler = omp.events.get("session_before_compact");
-        assert.ok(ompHandler, "omp under bili launch: handler registered");
-        assert.equal(await ompHandler({}, undefined), undefined, "unannounced (manual) compaction stays user-owned");
-        const ompStart = omp.events.get("auto_compaction_start");
-        const ompEnd = omp.events.get("auto_compaction_end");
-        assert.ok(ompStart, "omp tracks auto_compaction_start announcements");
-        assert.ok(ompEnd, "omp tracks auto_compaction_end announcements");
-        ompStart({}, undefined);
-        assert.deepEqual(await ompHandler({}, undefined), { cancel: true }, "announced auto compaction is cancelled");
-        assert.equal(await ompHandler({}, undefined), undefined, "the announcement is consumed by the cancel");
-        ompStart({}, undefined);
-        ompEnd({}, undefined);
-        assert.equal(await ompHandler({}, undefined), undefined, "aborted auto pass (end before hook) leaves manual unblocked");
+        assert.equal(omp.events.get("session_before_compact"), undefined, "omp never vetoes native compaction");
+        assert.equal(omp.events.get("auto_compaction_start"), undefined, "omp does not track auto compaction starts for cancellation");
+        assert.equal(omp.events.get("auto_compaction_end"), undefined, "omp does not track auto compaction ends for cancellation");
     } finally {
         if (prevProxy === undefined) delete process.env.BILLION_CONTEXT_PROXY;
         else process.env.BILLION_CONTEXT_PROXY = prevProxy;
@@ -533,28 +522,23 @@ test("#1382: compaction cancel requires evidence the proxy carries this conversa
         assert.equal(await handler({ reason: "threshold" }, httpCtx("sess-down")), undefined, "unreachable proxy → no ownership evidence → native compaction proceeds");
     });
 
-    // (G) omp parity: announced auto passes get the same evidence gate.
-    const ompCtx = httpCtx("sess-omp");
-    const runOmpCase = async (statusOk: boolean, expectCancel: boolean, label: string): Promise<void> => {
+    // (G) omp parity: no session_before_compact hook exists at all, so neither
+    // a carried nor an uncarried omp session can be cancelled.
+    for (const statusOk of [true, false]) {
         const proxy = await startFakeProxy({ statusOk });
         try {
             await withEnv({ BILLION_CONTEXT_PROXY: proxy.origin }, async () => {
                 const omp = makeFakePi();
                 createBiliPlugin("omp")(omp as never);
-                const handler = omp.events.get("session_before_compact")!;
-                omp.events.get("auto_compaction_start")!({}, undefined);
-                const got = await handler({}, ompCtx);
-                assert.deepEqual(got, expectCancel ? { cancel: true } : undefined, label);
+                assert.equal(omp.events.get("session_before_compact"), undefined, "omp compaction hook is never registered");
             });
         } finally {
             await proxy.close();
         }
-    };
-    await runOmpCase(true, true, "omp: proxy confirms carriage → announced auto compaction cancelled");
-    await runOmpCase(false, false, "omp: proxy never saw the conversation → announced auto compaction proceeds");
+    }
 
-    // (H) omp identity fast path: a successful identity register is local
-    // evidence — the cancel holds even though the proxy reports unknown.
+    // (H) omp identity fast path still stamps the conversation key and never
+    // cancels compaction.
     const identityProxy = await startFakeProxy({ statusOk: false });
     try {
         await withEnv({ BILLION_CONTEXT_PROXY: identityProxy.origin }, async () => {
@@ -565,8 +549,7 @@ test("#1382: compaction cancel requires evidence the proxy carries this conversa
             const ctx = { ...httpCtx("sess-omp-id"), model: { contextWindow: 1000000, baseUrl: `${identityProxy.origin}/bili/https://api.example.com/v1` } };
             const payload = await omp.events.get("before_provider_request")!({ payload: { messages: [{ role: "user", content: "hi" }] } }, ctx);
             assert.equal((payload as { prompt_cache_key?: string })?.prompt_cache_key, "sess-omp-id", "identity registration completed with the request");
-            omp.events.get("auto_compaction_start")!({}, undefined);
-            assert.deepEqual(await omp.events.get("session_before_compact")!({}, ctx), { cancel: true }, "identity-registered session is carried by construction");
+            assert.equal(omp.events.get("session_before_compact"), undefined, "identity-registered omp session is never cancelled");
         });
     } finally {
         await identityProxy.close();

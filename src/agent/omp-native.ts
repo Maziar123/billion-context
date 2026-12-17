@@ -9,10 +9,11 @@
 //      are rewritten to `<proxy>/bili/<full-upstream-url>` (verified
 //      patchable under Bun — omp runs on a bundled bun);
 //   3. set BILLION_CONTEXT_PROXY so the shared plugin (pi.ts) detects the
-//      proxy through its existing env fallback — tools, /acp, the compaction
-//      cancel and the prompt_cache_key stamp all reuse the launcher-mode
-//      code paths. omp never emits before_provider_headers, so its
-//      runtime-info report (#955) rides before_provider_request instead.
+//      proxy through its existing env fallback — tools, /acp and the
+//      prompt_cache_key stamp reuse the launcher-mode code paths. OMP native
+//      compaction (auto and manual) stays host-owned. omp never emits
+//      before_provider_headers, so its runtime-info report (#955) rides
+//      before_provider_request instead.
 // Posture (planNativeOmp — #886/#983 mechanism, ported to the omp lane for
 // #1795): a preset BILLION_CONTEXT_PROXY (or explicit BILLION_CONTEXT_ATTACH)
 // is an ATTACH target, not a stand-down — the pseudo-attach hole used to
@@ -403,9 +404,8 @@ export function armNativeOmp(p: typeof plan): void {
         state.onGiveUp = () => {
             // We wrote BILLION_CONTEXT_PROXY at successful bootstrap. If the proxy
             // dies mid-session and the respawn fails, traffic goes direct — clear
-            // the env so event-time ownership checks (session_before_compact
-            // cancel, prompt_cache_key stamping) stop claiming compression
-            // ownership and native compaction comes back with the direct traffic.
+            // the env so event-time ownership checks (prompt_cache_key stamping)
+            // stop claiming compression ownership. Native compaction is host-owned.
             delete process.env.BILLION_CONTEXT_PROXY;
         };
         state.ready = start();

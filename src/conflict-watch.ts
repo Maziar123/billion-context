@@ -136,8 +136,9 @@ export function conflictRemediation(client: string | undefined): string {
         case "codex":
             return "BILI_CODEX_COMPACT=intercept by default: bili intercepts codex compaction in every form — explicit (/compact, /responses/compact, compaction_trigger) and the inline auto-compact that transits as an ordinary turn detected by its SUMMARIZATION_PROMPT template (#3008) — if you set pass, remove the override; a compaction bili merely observed (pass/gate) is rebased post-hoc (#2372)";
         case "pi":
+            return "the bili extension cancels pi's native auto-compaction while it carries the conversation — seeing this suggests missing carriage evidence or an old version; report client + bili version";
         case "omp":
-            return "the bili extension cancels the client's native auto-compaction while it carries the conversation — seeing this suggests missing carriage evidence or an old version; report client + bili version";
+            return "omp native compaction is supported: the bili extension forwards its boundary and reconciles stale folds on the next request — seeing this suggests the boundary notification/metadata was dropped or an old bili build; report client + bili version";
         default:
             return "disable the client's own auto-compaction (or route this session around bili), then start a fresh session — the ledger is per-session, so old entries clear with the old session";
     }

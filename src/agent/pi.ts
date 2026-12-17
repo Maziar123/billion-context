@@ -1307,19 +1307,13 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                 }
             }
         }
-        // #535: cancel the host's NATIVE compaction so its summarizer never
+        // #535: cancel pi's NATIVE auto-compaction so its summarizer never
         // fires alongside bili's ACP compression — the in-extension
         // replacement for the old compaction-off config injection. pi's event
         // carries `reason`: cancel only threshold + overflow so manual
-        // /compact stays user-owned. omp (#851): session_before_compact
-        // carries NO reason field, so at hook level manual compaction
-        // (/compact, plan-mode "Approve and compact context") is
-        // indistinguishable from auto — but every auto pass announces itself
-        // first via auto_compaction_start (reason threshold|overflow|idle|
-        // incomplete), which omp emits (awaited) before the hook fires;
-        // manual paths never do. Track the announcement: announced passes
-        // stay cancelled, unannounced ones are left user-owned. A surviving
-        // native compaction is safe: the proxy archives the unreachable
+        // /compact stays user-owned. omp native compaction (auto, including
+        // automatic handoff, and manual) is never cancelled: the plugin
+        // registers no OMP compaction hooks; the proxy archives unreachable
         // blocks on session_compact (#395).
         // Whether we own compression is decided at EVENT time, not load time:
         // in native mode (#519) the proxy origin lands in
@@ -1375,29 +1369,13 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                 return false;
             }
         };
-        if (agent === "pi" || agent === "omp") {
-            if (agent === "pi") {
-                pi.on("session_before_compact", async (event, ctx) => {
-                    const ev = event as unknown as { reason?: unknown; branchEntries?: unknown };
-                    if (ev.reason !== "threshold" && ev.reason !== "overflow") return undefined;
-                    if (!(await ownsCompaction(ctx, ev.branchEntries))) return undefined;
-                    return { cancel: true };
-                });
-            } else {
-                let autoPending = false;
-                pi.on("auto_compaction_start", () => {
-                    autoPending = true;
-                });
-                pi.on("auto_compaction_end", () => {
-                    autoPending = false;
-                });
-                pi.on("session_before_compact", async (event, ctx) => {
-                    if (!autoPending) return undefined;
-                    if (!(await ownsCompaction(ctx))) return undefined;
-                    autoPending = false;
-                    return { cancel: true };
-                });
-            }
+        if (agent === "pi") {
+            pi.on("session_before_compact", async (event, ctx) => {
+                const ev = event as unknown as { reason?: unknown; branchEntries?: unknown };
+                if (ev.reason !== "threshold" && ev.reason !== "overflow") return undefined;
+                if (!(await ownsCompaction(ctx, ev.branchEntries))) return undefined;
+                return { cancel: true };
+            });
         }
         // #535 omp-only: omp resolves modelRoles.default into options.model
         // from the PRE-extension static catalog (main.ts: "scope is resolved
