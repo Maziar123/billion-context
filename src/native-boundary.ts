@@ -175,7 +175,7 @@ export function encodeBoundaryHeader(boundary: NativeCompactionBoundary): string
     return Buffer.from(JSON.stringify(boundary), "utf8").toString("base64url");
 }
 
-export function decodeBoundaryHeader(value: unknown, fallbackSessionId: string): NativeCompactionBoundary | undefined {
+function decodeBoundaryHeader(value: unknown, fallbackSessionId: string): NativeCompactionBoundary | undefined {
     if (typeof value !== "string" || value.trim().length === 0) return undefined;
     try {
         const text = value.trim();
