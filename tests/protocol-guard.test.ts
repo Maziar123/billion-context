@@ -82,7 +82,6 @@ test("inspectProtocolHeaders rejects every legacy x-bili transport carrier", () 
     const carriers = [
         "x-bili-msg-ids",
         "x-bili-plugin-turn",
-        "x-bili-turn-id",
         "x-bili-msgid-mode",
     ];
     for (const carrier of carriers) {
@@ -102,8 +101,8 @@ test("inspectProtocolHeaders is case-insensitive and surfaces every offender", (
     // Header names are case-insensitive on the wire; the guard lowercases them.
     // A legacy carrier in any casing is still flagged under its lowercased name.
     assert.deepEqual(
-        inspectProtocolHeaders({ "X-Bili-Msg-Ids": "a", Accept: "*/*", "X-Bili-Turn-Id": "b" }),
-        ["x-bili-msg-ids", "x-bili-turn-id"],
+        inspectProtocolHeaders({ "X-Bili-Msg-Ids": "a", Accept: "*/*", "X-Bili-Plugin-Turn": "b" }),
+        ["x-bili-msg-ids", "x-bili-plugin-turn"],
     );
 });
 
@@ -140,6 +139,8 @@ test("allowlist keeps the consumed identity + plugin surfaces", () => {
         "x-bili-plugin",
         "x-bili-plugin-conversation",
         "x-bili-plugin-agent",
+        "x-bili-host-recovery-owner",
+        "x-bili-turn-id",
         "x-session-id",
         "x-session-affinity",
         "x-opencode-session",
@@ -183,12 +184,26 @@ test("inspectProtocolHeaders prefix tolerance does not widen the allowlist", () 
         inspectProtocolHeaders({
             "sec-fetch-mode": "cors",
             "x-stainless-arch": "arm64",
-            "x-bili-turn-id": "5",
+            "x-bili-plugin-turn": "5",
             "xsec-fetch-mode": "evil",
             "x-random-thing": "r",
         }),
-        ["x-bili-turn-id", "x-random-thing", "xsec-fetch-mode"],
+        ["x-bili-plugin-turn", "x-random-thing", "xsec-fetch-mode"],
     );
+});
+
+test("allowlist keeps native host-recovery and turn-id bookkeeping on the plugin lane", () => {
+    // The bundled omp runtime proof failed when its host-owned truncation
+    // marker and direct-send correlation id reached the guard. Both are
+    // consumed or stripped inside bili, never legacy carriers.
+    const nativeHeaders: Record<string, string> = {
+        "x-bili-plugin": "omp",
+        "x-bili-plugin-conversation": "sess-omp",
+        "x-bili-host-recovery-owner": "omp",
+        "x-bili-turn-id": "turn-1",
+        "x-session-id": "sess-omp",
+    };
+    assert.deepEqual(inspectProtocolHeaders(nativeHeaders), []);
 });
 
 test("inspectProtocolHeaders tolerates the codex / OpenAI-compatible client wire headers", () => {
