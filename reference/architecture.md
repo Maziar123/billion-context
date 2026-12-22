@@ -90,6 +90,7 @@ billion-context/
 │   ├── stream-google.ts          # Google native stream processing
 │   ├── stream-error.ts           # Minimal SSE error+finish sequence for failed streams
 │   ├── stream-terminal.ts        # Terminal-state observer for native-compaction responses (#321)
+│   ├── native-boundary.ts        # Host-native compaction boundary identity + private request metadata: dedupe/stale rejection and latest-boundary recovery
 │   ├── exit-matrix.ts            # Wire-exit × cross-cutting-concern enumeration matrix (#588)
 │   ├── exit-deadline.ts          # 5s cap on the exit flush path (EXIT_FLUSH_DEADLINE_MS, #5753)
 │   ├── degenerate-retry.ts       # Continuation-nudge retry body builder
@@ -109,6 +110,7 @@ billion-context/
 │   ├── compress-settings.ts      # Three-level compress config merge (global→provider→model)
 │   ├── chat-pack.ts              # Bundled chat prompt pack: relationship-first compress philosophy (#5319)
 │   ├── compress-tool.ts          # ACP tool surface — thin re-export from acp-kernel
+│   ├── async-compress.ts         # Plugin-route async compress (#3000): queue summary off-lock, revalidate ranges on commit, deliver the outcome as a one-shot ephemeral carrier
 │   ├── decompress-shared.ts      # Shared decompress logic + large-decompress tmp retention cap
 │   ├── fold-reconcile.ts         # Fold-anchor reconciliation for stable prefix cache
 │   ├── generation-boundary.ts    # Standing generation-boundary note for post-switch stale-ref residue (#4305)
@@ -169,10 +171,10 @@ billion-context/
 │   │   ├── driver.ts             #   SQLite driver ladder: bun/node builtin, host, self-downloaded (#2833)
 │   │   ├── engine-bootstrap.ts   #   Self-downloads pinned better-sqlite3 prebuilt when no engine exists
 │   │   ├── identity.ts           #   messages-table identity hash: strips position metadata (#4390)
-│   │   ├── egress-state.ts         #   Egress op-log outbound view: dual-table state+flow, replay, compaction, any-seq rollback (#7398)
-│   │   ├── egress-block.ts         #   Egress block op-log: dual-table block state+flow, replay, compaction, point-fork, kstate sidecar (#7577, rollout egressPlane)
+│   │   ├── egress-state.ts         #   Egress op-log outbound view: dual-table state+flow, paged replay/reads, full-table-load assertion, any-seq rollback (#7398/#9133)
+│   │   ├── egress-block.ts         #   Egress block op-log: dual-table block state+flow, paged replay/reads, full-table-load assertion, point-fork, kstate sidecar (#7577/#9133, rollout egressPlane)
 │   │   ├── egress-fold.ts          #   Egress atomic fold write: message batch + block batch committed in ONE db.transaction (all-or-nothing fold; a corrupt block batch rolls back the whole write, the message plane is retried alone) (#8312, rollout egressPlane)
-│   │   ├── egress-record.ts        #   Egress op-log RECORDING: build the outbound view rows, diff vs prev, append sparse ops, fold-triggered compaction (#7398, rollout egressPlane)
+│   │   ├── egress-record.ts        #   Egress op-log RECORDING: build the outbound view rows, diff vs prev, echo-prefix pruning (#9119/#9134), append sparse ops, fold-triggered compaction (#7398, rollout egressPlane)
 │   │   ├── egress-usage.ts         #   Egress usage event stream: the cache-ledger mutations as an append-only M/S/F op log (append/fork/delete, restart replay rows, usage:stats materialization) (owner ruling 2026-11-27, rollout egressPlane)
 │   │   ├── egress-serve.ts         #   Egress op-log SERVE: rebuild the outbound elements from the self-contained op-log rows (byte-identity chain, ladder recovery, whole-turn degrade) + shadow byte comparison (#7398, rollout egressPlane)
 │   │   ├── ingest.ts             #   Legacy → unified row mapping + legacy view rebuild (#2671)

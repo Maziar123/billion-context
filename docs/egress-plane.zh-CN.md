@@ -284,3 +284,13 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 **egress OFF 时 legacy lane 原样不动。** 对显式关闭 plane 的部署,#309 匿名 prefix-affinity lane 依然存在——拒绝是 egress-plane 的裁定,不是删除匿名 lane。`scripts/release-gate-local.mjs` 相应地为其基线 lane **显式**写入 `rollout.features.egressPlane: false`:该 knob 自 2026-12-09 裁定起就是 DEFAULT-ON,key 缺席不再意味着「plane 关」。
 
 **测试。** `tests/egress-identity-required.test.ts`(eg ON + 带历史的匿名请求 → 400、上游零命中、不登记会话;anthropic 错误形态;`prompt_cache_key` 按原值放行——不过度触发;eg OFF → legacy lane 照常服务且续接;`count_tokens` 与 #6548 单发保持豁免)。
+
+## 17. 全表加载断言与分页读取（#9127/#9128/#9130/#9133/#9134，2026-12-22）
+
+**断言。** 上游 `#9128` 禁止将整张 `egress_flow` / `egress_block_flow` 表加载进内存：五个全表读取点会抛出 `EgressFullTableLoadError`（`readStateRows`、`egressMaterializeState`、`egressStateAt`、`egressFlowWalkBack`、`egressBlockReplay`）。这些抛出点保留——新的全表扫描必须响亮失败，而不是悄悄吃内存。
+
+**state 与 flow。** `egress_state` / `egress_block_state` 是有界 live 视图（约 KEEP 行，折叠时物理裁剪），整表加载（如重启加载）可以接受。`egress_flow` / `egress_block_flow` 是只追加账本，永不整表加载。`#9133` 把全表读取调用点换成 keyset/cursor 分页读取：`egressStateView` 经 `idx_egress_state_pos`（新索引，对已有库幂等补建）分页读取有界 state 视图；`applyOpsToState` 改为按 `rid` 主键点查，不再构建完整 pos 索引；`egressStateAtPaged`、`egressMaterializeStatePaged`、`egressFlowWalkBackPaged`、`egressBlockReplayPaged` 用游标分页遍历 flow 账本，每条 live 行经 `idx_egress_flow_rid` 取 birth payload。O(n) 重放工作量不变；内存按页有界。
+
+**回显前缀剪枝（#9134）。** `recordEgressTurn` 的 armed 断言 `assertNoFullDuplicateWrites(prev, next)` 会看到合法增量流量（#8966 增量臂、fold/reanchor 重录、普通客户端全量重发）中绑定到已接受 rid 的行。在计算出 op 批、且 armed U-gate 通过之后，从 `next` 中剪掉已绑定行（`rid` 属于 `prevRids`），让断言只看新增尾巴。写集（`ops`）与断言本身均不变：非豁免漂移仍被 armed U-gate 拒绝；未绑定漂移获得新 rid，仍被断言抓住。
+
+**测试。** `tests/egress-full-table-load.test.ts`（五个全表断言抛出点在调用时仍抛出；分页替代路径在空会话上跑通）与 `tests/egress-9119-incremental-seam.test.ts`（合法增量臂、普通客户端稳态重发、绑定漂移被 U-gate 原子拒绝、未绑定漂移仍被断言抓住）。
