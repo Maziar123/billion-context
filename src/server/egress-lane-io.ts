@@ -52,11 +52,12 @@
 
 import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, markEgressRecordingFault, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
-import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressConcurrentWriteError } from "../storage/egress-state.js";
+import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressConcurrentWriteError, EgressFullTableLoadError } from "../storage/egress-state.js";
 import { EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
+import { withoutTurnSeparators } from "../turn-separator.js";
 import { getStore } from "../persist.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
@@ -647,9 +648,9 @@ export function recordEgressTurnSafely(
  *  one-shot dense per-session number that IS the row's identity (#9013) —
  *  and this stamps that number onto the core as `ledgerSeq`, the same space
  *  the kernel's refs/prune/compress consume (CoreMessage .ledgerSeq, refs
- *  #4316 L3). The block coordinates the kernel later proves from these
- *  stamps (CompressionBlock.startSeq/endSeq, "recorded only when the fold
- *  can prove the claim exact") therefore live in the identical flow space:
+ *  #4316 L3). The coverage intervals the kernel later proves from these
+ *  stamps (CompressionBlock.coveredRanges — #9120, "recorded only when the
+ *  fold can prove the claim exact") therefore live in the identical flow space:
  *  no conversion, no view lookup, no id parsing.
  *
  *  The rid is read from the ROW, never parsed out of an id string. The id
@@ -1013,6 +1014,11 @@ export function recordEgressReply(
         // the reply tail.
         const requestCore = rebuildCoreFromLog(view);
         if (requestCore === null) return false;
+        // #9121: legacy ledgers may still carry acp_turn_sep_* rows booked
+        // before the record seam started stripping them. The flow writer now
+        // refuses separator rows outright (EgressInvariantFaultError), so heal
+        // the rebuilt view at read time; new sessions have none — no-op.
+        const requestHistory = withoutTurnSeparators(requestCore);
         const baseSeq = st.egressStateMaxSeq(sessionId);
         const systemText = view.find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes ?? "";
         const before = view.length;
@@ -1025,7 +1031,7 @@ export function recordEgressReply(
             // with the explicit 'res' direction, the same direction the
             // record-at-generation capture path gives them, so both recorders
             // agree on a row's source direction without any diff inference.
-            conversation: [...requestCore, ...replyMessages.map((m) => ({ ...m, direction: "res" as const }))],
+            conversation: [...requestHistory, ...replyMessages.map((m) => ({ ...m, direction: "res" as const }))],
             systemText,
             nowMs: Date.now(),
             // Record-only (unarmed): the reply is server-generated and trusted,
@@ -1039,6 +1045,8 @@ export function recordEgressReply(
         });
         return recorded.length > before;
     } catch (err) {
+        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
         // #8856 (review P1): the owner's citation-tag assertion is a hard fault —
         // never degrade it to a warn line on the response path. Same rule as
         // recordEgressTurnSafely's rethrow ladder: the row must not land untagged.

@@ -51,6 +51,8 @@ import { egressAuthorityArmed, egressBlockLedgerFor, egressTruncationRids, recor
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
+import { EgressFullTableLoadError } from "../storage/egress-state.js";
+import { withoutTurnSeparators } from "../turn-separator.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 
 function appendGoogleNudge(contents: GoogleContent[], text: string, model?: string): GoogleContent[] {
@@ -576,7 +578,9 @@ export async function prepareGoogle(
                     baseSeq: egressAuth?.baseSeq ?? 0,
                     // #9021: incremental-resend arm re-records own ledger seed rows — skip fork cutoff.
                     incrementalResend: incrView !== undefined,
-                    conversation: laneCoreForRecord,
+                    // #9121: turn separators are OUTBOUND-ONLY; a legacy dirty ledger replayed
+                    // through this lane must not re-book them (the record seam would fault).
+                    conversation: withoutTurnSeparators(laneCoreForRecord),
                     systemText: googleOutboundSystem ?? googleClientSystem,
                     log,
                     blockLedger: egressBlockLedgerFor(session),
@@ -643,6 +647,7 @@ export async function prepareGoogle(
             } else if (useDecide) {
                 const ranges = turn.nudge.compressibleRanges ?? [];
                 const sideBody: Record<string, unknown> = { ...parsed, contents: [...rebuiltContents, { role: "user", parts: [{ text: buildDecisionPrompt(ranges) }] }], tools: toolsOut, systemInstruction, generationConfig: { ...(parsed.generationConfig ?? {}), maxOutputTokens: decide.maxTokens } };
+                delete sideBody.prompt_cache_key;
                 stripDecisionReasoningFields("google", sideBody);
                 const outcome = await runNudgeDecision({ req, opts, protocol: "google", sideBody, session, log });
                 if (outcome.kind === "yes") {
@@ -734,6 +739,11 @@ export async function prepareGoogle(
     }
 
     const rebuilt: GoogleRequestBody = { ...parsed, contents: rebuiltContents, tools: toolsOut, systemInstruction };
+    // #9114: prompt_cache_key is the omp plugin's session id stamped for the
+    // proxy's identity chain (#268 parity with prepareAnthropic), not part of
+    // the Gemini API — strip it so the real upstream never sees a field it
+    // doesn't know.
+    delete (rebuilt as Record<string, unknown>).prompt_cache_key;
     clampOutgoingOutput(rebuilt as Record<string, unknown>, "generationConfig.maxOutputTokens", { systemText: googleClientSystem, tools: toolsOut, processedMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserveFor(session, "google", rebuilt, opts, upstreamOrigin), kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, upstreamOrigin, opts.sessionHeader, model) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
     // #532: title-gen side requests carry their own tiny system — skip them.
     if (!isTitleGen && googleOutboundSystem !== undefined) {
@@ -804,6 +814,7 @@ export function prepareGoogleCountTokens(
         const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: ccrLoopConfig(session, { ...config, egressPlaneOn: egressPlaneGateOn() }), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });
         const stripped = stripKernelSummaries(turn.messages, turn.state);
         const rebuilt: GoogleRequestBody = { ...parsed, contents: coreToGoogle(stripped as BiliMessage[], { model }) };
+        delete (rebuilt as Record<string, unknown>).prompt_cache_key; // #9114: pck parity with the main lane
         log("info", `[${sessionId}] countTokens pruned: ${stampedMsgs.length} → ${stripped.length} msgs`);
         return {
             body: JSON.stringify(rebuilt),
@@ -815,6 +826,8 @@ export function prepareGoogleCountTokens(
             compressInjected: false,
         };
     } catch (err) {
+        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
         log("warn", `[${sessionId}] countTokens prune failed, forwarding unchanged: ${String(err)}`);
         return {
             body: JSON.stringify({ ...parsed }),

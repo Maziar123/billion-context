@@ -48,7 +48,7 @@ import { log as loggerLog } from "../logger.js";
 import { rekeyWindowCores } from "./fastpath.js";
 import { stripRawStage } from "../marker/engine.js";
 import type { WireProtocol } from "../util.js";
-import type { EgressViewRow } from "../storage/egress-state.js";
+import { EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
 
 /** Below this many wire bytes the full parse is cheap enough that the probe
  *  is not worth running (matches the pf-lane floor). */
@@ -424,16 +424,14 @@ export function probeFromScan(opts: {
     // conversation header (gate) OR a prompt_cache_key — a scanned top-level
     // string that neither depends on the conversation array.
     if (!gate.hasIdentity) {
-        // B3#F1: googleIdentity (handle.ts) does NOT promote prompt_cache_key to
-        // identity the way openai/anthropic/responses do (they call
-        // preferPromptCacheKeyIdentity; google uses v1ConvId ?? googleSignal only).
-        // A google request armed by pck alone gets a CONSTANT content-fingerprint
-        // sessionId (the synth body's contents is a null marker -> hashId("default")),
-        // so two such conversations would collide onto one shared egress ledger
-        // (cross-conversation read). Require a real conversation header for google
-        // so the probe gate stays in sync with googleIdentity; pck-alone google
-        // falls back to the byte-exact legacy full parse.
-        if (gate.protocol === "google") return null;
+        // #9114: googleIdentity (handle.ts) now promotes prompt_cache_key like
+        // openai/anthropic/responses do (preferPromptCacheKeyIdentity), so a
+        // pck-alone google body is accepted here the same way — the probe gate
+        // stays in sync with googleIdentity. The old B3#F1 rejection existed
+        // only because a pck-only google identity was a CONSTANT content-
+        // fingerprint (synth contents null marker -> hashId("default")), which
+        // would collide two conversations onto one shared egress ledger; with
+        // the pck promoted, the identity is the client's own stable session id.
         const pckSpan = view.fieldSpans.get("prompt_cache_key");
         let pck = "";
         if (pckSpan !== undefined) {
@@ -753,6 +751,8 @@ export function assembleIncrementalView(opts: {
     try {
         view = st.egressStateView(sessionId);
     } catch (err) {
+        // #9130 ruling: the full-table-load assertion keeps its identity — no conversion.
+        if (err instanceof EgressFullTableLoadError) throw err;
         log("error", "[incr] egress state view failed — hard fail");
         throw new IncrementalResendError(`incremental resend: egress state view failed — ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -934,7 +934,9 @@ export function tryAssembleIncrView(opts: {
     let ledgerEmpty = false;
     try {
         ledgerEmpty = st.egressStateView(sessionId).length === 0;
-    } catch {
+    } catch (err) {
+        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
         // fall through — assembleIncrementalView reads the same view and throws loudly.
     }
     if (ledgerEmpty) return undefined;

@@ -2877,7 +2877,7 @@ test("#1362: omp child sessions report parentConversationId in the identity regi
 // (omp onPayload chain), so the matrix below drives the real handler and
 // asserts exactly which payload shapes get stamped. fakeCtx(undefined) keeps
 // registerTools a no-op (no proxy) so the test is pure.
-test("omp before_provider_request stamps prompt_cache_key only for chat-completions payloads (injection matrix)", async () => {
+test("omp before_provider_request stamps prompt_cache_key for conversation-shaped payloads (injection matrix)", async () => {
     const sid = "omp-uuid-abc";
     const mk = (): FakePi => {
         const pi = makeFakePi();
@@ -2918,11 +2918,12 @@ test("omp before_provider_request stamps prompt_cache_key only for chat-completi
         const out = await handler(pi, { messages: [{ role: "user", content: "hi" }], prompt_cache_key: "native-pck" });
         assert.equal(out, undefined, "native pck is not overridden");
     }
-    // responses payload (input array) → untouched
+    // responses payload (input array) → stamped too (#9114 conversation-shape gate)
     {
         const pi = mk();
-        const out = await handler(pi, { input: [{ role: "user", content: "hi" }] });
-        assert.equal(out, undefined, "responses payload (input) untouched");
+        const out = await handler(pi, { input: [{ role: "user", content: "hi" }] }) as Record<string, unknown>;
+        assert.equal(out.prompt_cache_key, sid, "responses payload (input) stamped with the omp session id");
+        assert.deepEqual(out.input, [{ role: "user", content: "hi" }], "rest of the payload preserved");
     }
     // anthropic wire shape (messages + max_tokens) → stamped too when the
     // destination is proxy-visible: the plugin cannot tell the wires apart by
