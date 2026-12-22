@@ -18,7 +18,7 @@ const M = (id: string, text: string, role: BiliMessage["role"] = "user"): BiliMe
 // rid-only ruling 2026-12-18: rows must carry their rid as a leading acp tag to be
 // stable across resends (the structural matching that pinned untagged rows is gone).
 const TAG = (rid: number, tokens = 177) =>
-  `\x3cacp tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
+  `\x3cacp dir="req" tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
 
 function open() {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-authority-"));
@@ -147,6 +147,10 @@ test("egressAuthorityProbe: identity + order + sampled-byte rows (#3617 both dir
 // and idless conversations are recorded with the placeholder id "" — it is NOT a
 // client-asserted identity, so several rows legitimately share it. The probe's
 // order check must not read an in-order echo of such rows as a reorder.
+// #8949: on the egress plane the codec mints "" for an idless body (the
+// acp_flow placeholder and the #8953 bytes-id rejection are retired together —
+// an identity-less row is a birth, never a fault). The fixtures carry the
+// production "" id directly; the probe's duplicate-id semantics are unchanged.
 const toolMsg = (id: string, text: string): BiliMessage => ({ id, role: "tool", contentType: "tool-result", text });
 
 test("egressAuthorityProbe: duplicate server-issued ids echoed in order pass (#opencodeeg flow-freeze)", () => {
@@ -257,7 +261,7 @@ test("egress-lane-io: a NEW '' row beyond the recorded count swaps; echoed '' ro
         // #8856: the op-log bytes carry the record-time citation tag — the
         // echoed row serves the tagged ledger bytes (toolB = rid 3,
         // contentType tool-result → classifyType "tool", "toolB" → 2 tokens).
-        assert.ok(a2.swappedCore!.some((m) => m.text === `<acp tokens="2" type="tool">m00003</acp>\ntoolB`), "the echoed '' row serves the op-log bytes");
+        assert.ok(a2.swappedCore!.some((m) => m.text === `<acp dir="req" tokens="2" type="tool">m00003</acp>\ntoolB`), "the echoed '' row serves the op-log bytes");
         const rowsAfter = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
         assert.ok(rowsAfter.n > rowsBefore.n, `the flow advanced past the bootstrap rows (before: ${rowsBefore.n}, after: ${rowsAfter.n})`);
     } finally {
@@ -298,7 +302,14 @@ test("egress-lane-io: authority seam records first, then serves the written view
     }
 });
 
-test("egress-lane-io: probe failure degrades to legacy — flow NOT advanced (#3617 both directions)", () => {
+// The legacy fallback (serve client bytes, re-attempt next turn) is NON-eg only.
+// rule 0 / owner ruling "eg mode: failure is failure" ("a3 不要回退，eg 模式不能
+// 回退到其他模式") reversed this for eg mode — the eg-side hard-fail is pinned in
+// the next test. The gate is read per-call (knobs.ts egressPlaneGateOn), so each
+// test pins BILI_ROLLOUT_EGRESS_PLANE explicitly and restores it.
+test("egress-lane-io: probe failure degrades to legacy — flow NOT advanced (NON-eg path, #3617 both directions)", () => {
+    const savedGate = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0"; // the legacy degrade lives OUTSIDE eg mode
     const H = open();
     const session = { metadata: {} } as unknown as Session;
     try {
@@ -316,6 +327,41 @@ test("egress-lane-io: probe failure degrades to legacy — flow NOT advanced (#3
         const ok = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: [M("m1", "alpha"), M("m2", "beta"), M("m3", "gamma")], log: quiet, armed: true });
         assert.ok(ok.swappedCore !== null, "a conforming next turn swaps again");
     } finally {
+        if (savedGate === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE; else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedGate;
+        H.db.close();
+        fs.rmSync(H.dir, { recursive: true, force: true });
+    }
+});
+
+// rule 0 / A3: in EG mode the same probe failure is a LOUD fault — the turn
+// fails, the flow is NOT advanced, and we never serve legacy client bytes. No
+// egressFlowUnreadable latch (a probe failure is per-turn; the flow is healthy),
+// so a conforming re-attempt still swaps. Deleting the eg-gate throw in
+// resolveEgressAuthority's probe-fail branch fails this test (it would degrade
+// instead of throwing).
+test("egress-lane-io: probe failure in EG mode is a LOUD fault — no legacy fallback (rule 0 / A3)", () => {
+    const savedGate = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1"; // eg mode: failure is failure
+    const H = open();
+    const session = { metadata: {} } as unknown as Session;
+    try {
+        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 1 });
+        const rowsBefore = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
+        void view;
+        // reordered client rows → probe fails → eg mode REFUSES the legacy fallback
+        assert.throws(
+            () => resolveEgressAuthority({ session, st: H.store, sessionId: S, core: [M("m2", "beta"), M("m1", "alpha")], log: quiet, armed: true }),
+            EgressAuthorityRejectError,
+            "eg mode never degrades to legacy bytes on a probe failure",
+        );
+        const rowsAfter = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
+        assert.equal(rowsAfter.n, rowsBefore.n, "the flow did NOT advance on the failed turn");
+        assert.equal(session.metadata["egressFlowUnreadable"], undefined, "a probe failure is per-turn — NO operator-reset latch (the flow itself is healthy)");
+        // ...and a conforming re-attempt still swaps (the failure was per-turn, not a latch)
+        const ok = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: [M("m1", "alpha"), M("m2", "beta"), M("m3", "gamma")], log: quiet, armed: true });
+        assert.ok(ok.swappedCore !== null, "a conforming next turn still swaps — no latch was set");
+    } finally {
+        if (savedGate === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE; else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedGate;
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });
     }
