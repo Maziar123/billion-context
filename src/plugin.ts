@@ -10,7 +10,7 @@ import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { EgressInvariantFaultError, recordEgressTurn, markForkReanchorPending, EGRESS_SYSTEM_MSGID, isEgressRecordingFault, type EgressSourceMsg } from "./storage/egress-record.js";
 import { EgressFullTableLoadError } from "./storage/egress-state.js";
-import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids } from "./server/egress-lane-io.js";
+import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids, reasoningBlankRidsFromRefs } from "./server/egress-lane-io.js";
 import { renderAnchorTag } from "./server/egress-anchor.js";
 import { EGRESS_LAST_ANCHOR_KEY } from "./server/egress-incremental.js";
 import { cloneStoreForRefs } from "./store.js";
@@ -2163,8 +2163,8 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // shorter than the rebuilt prefix -> 400 envelope_base_mismatch
             // ("prefix has N element(s) but branch has only M id-run(s)"). Seed
             // the child's stored base at the last forked row so the handshake
-            // rebuilds exactly the fork prefix (egressFlowRowsUpToRid returns the
-            // 'req' rows up to it) and the child's first turn retires the dropped
+            // rebuilds exactly the fork prefix (the 'req' rows up to
+            // it) and the child's first turn retires the dropped
             // tail — the self-heal the fork e2e describes. The fork point rid is
             // read off the aligned source id (r<rid>, the kernel-numbered flow rid);
             // a non-aligned fallback source (h_/host id) simply does not match and
@@ -2922,10 +2922,18 @@ export async function handlePluginTool(
                     // and no id parsing.
                     // #9121: egressOpLogSource already drops legacy acp_turn_sep_*
                     // rows at the source, so foldSrc is a clean replay.
+                    // #9176: reasoning reclamation rides the fold — enable the kernel's
+                    // reasoning-blank node for THIS compress-time render so the closed-round
+                    // oversized reasoning is reclaimed here (the per-turn pass no longer
+                    // blanks; the incremental arm runs every turn and must not reclaim).
+                    const foldReasoningBlank = session.metadata.reasoningBlank as
+                        | { enabled?: boolean; threshold?: number; tail?: boolean }
+                        | undefined;
+                    const foldConfig = ccrLoopConfig(session, effectiveConfig(session, deps.config));
                     const turn = deps.core.processTurn({
                         messages: foldSrc,
                         state: session.state,
-                        config: ccrLoopConfig(session, effectiveConfig(session, deps.config)),
+                        config: foldReasoningBlank !== undefined ? { ...foldConfig, reasoningBlank: foldReasoningBlank } : foldConfig,
                         tokenCount: statusInputBaseline(session),
                         renderTags: "none",
                         contentStore: contentStoreOf(session),
@@ -2963,6 +2971,11 @@ export async function handlePluginTool(
                         // provenance (the latch's rids), never by bytes. Without this the
                         // armed U-gate 500s on the issue's own reproduction path.
                         truncatedRids: egressTruncationRids(session.state),
+                        // #9176: the kernel's reasoning-blank node declared which reasoning
+                        // rows it blanked at fold time (refs -> rids); the armed U-gate
+                        // exempts exactly those rows' U (fold reclaim provenance), so the
+                        // reclaimed reasoning's bytes change doesn't trip the freeze.
+                        reasoningBlankRids: reasoningBlankRidsFromRefs(turn.reasoningBlankRefs),
                     });
                     // #9004: persist the booked carrier rid onto the block so the
                     // kernel stamps it as ledgerSeq on every re-render — the record

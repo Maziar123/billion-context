@@ -34,6 +34,7 @@ import {
   isMessageLatestProtected,
   isMessageProtected,
   isMessageProtectedWithPairing,
+  type ProtectedSetSnapshot,
 } from "./protected.js";
 import { isToolMessage } from "./message-kind.js";
 import {
@@ -103,6 +104,8 @@ export interface Ports {
 
 export interface CompressionCore {
   processTurn(input: ProcessTurnInput): ProcessTurnResult;
+  /** #9160: incremental entry — see ProcessTurnIncrementalInput. */
+  processTurnIncremental(input: ProcessTurnIncrementalInput): ProcessTurnResult;
   /** Kernel primitive behind acp_retrieve: resolve a ref to its stored
    *  original plus the wire-safe injection pair (see ccr.ts). */
   retrieve(store: MessageContentStore, ref: string): ApplyRetrieveResult;
@@ -167,6 +170,30 @@ export interface ProcessTurnInput {
    * the same class execute will — advertised and applied can't diverge.
    * Omit when `messages` already IS that class. */
   applyView?: CoreMessage[];
+}
+
+/** #9160: the incremental pass input. `messages` is the FRESH TAIL only —
+ *  the ledger seed is the ledger's business; this pass must not reprocess
+ *  it (the #9136 seed-echo family). The two extra fields restore what the
+ *  seed would have provided to a full pass. */
+/**
+ * #9160: the incremental entry. EGRESS-PLANE ONLY — the tail boundary
+ * (`ledgerView` = ledger seed + tail) is a ledger construct; an off-plane
+ * caller has no ledger to seed from and must use `processTurn`. The host gate
+ * (prepare-openai) only takes this path on an armed+swapped egress turn.
+ */
+export interface ProcessTurnIncrementalInput extends ProcessTurnInput {
+  /** The FULL authoritative view (ledger seed + tail) that the decision
+   *  nodes (recommend) judge foldability on. Required — without it a
+   *  tail-only pass advertises nothing (the tail alone is never
+   *  foldable) and the nudge's recommendation is empty forever. */
+  ledgerView: CoreMessage[];
+  /** #9160 stage-1: the protection sets assign-refs needs over the SEED
+   *  (a tail-only input carries none of it). The host computes it on its
+   *  ledger traversal (computeProtectedSetSnapshot) and never persists it.
+   *  Omit → assign-refs scans the input (only correct when `messages`
+   *  carries the full history). */
+  protectedSnapshot?: ProtectedSetSnapshot;
 }
 
 export interface ApplyCompressionInput {
@@ -1086,18 +1113,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
     // returned state carries THIS pass's snapshot for the next one.
     const inboundIds = input.messages.map((m) => m.id);
     const result = runPipeline(nodes, initial, ctx);
-    // #2362: lift dead-ref tombstones whose messages came back into the resent
-    // view (tombstone-with-clear — types.CompressionState.deadRefs).
-    let deadRefs = result.state.deadRefs;
-    if (deadRefs && deadRefs.length > 0) {
-      const inboundSet = new Set(inboundIds);
-      const kept = deadRefs.filter((ref) => {
-        const rawId = result.state.messageRefs.byRef[ref];
-        return !(rawId !== undefined && inboundSet.has(rawId));
-      });
-      deadRefs = kept.length > 0 ? kept : undefined;
-    }
-    const state = { ...result.state, lastPassIds: inboundIds, deadRefs };
+    const state = finalizePassState(result.state, inboundIds);
     const ccrEffect = result.effects.ccr as CcrEffect | undefined;
     // #6928: the #4521 armed-but-silent refresh line ("[ACP status: …]",
     // emitted on turns where a nudge plan is armed but its banner is not
@@ -1113,6 +1129,79 @@ export function createCore(ports: Ports = {}): CompressionCore {
       nudge: result.effects.nudge,
       terminalEscape: result.effects.terminalEscape,
       truncationSkipped: result.effects.truncationSkipped,
+      reasoningBlankRefs: result.effects.reasoningBlankRefs,
+      contentStore: ccrEffect?.store ?? contentStore,
+    };
+  }
+
+  /** #2362 tombstone-with-clear + the #462 lastPassIds snapshot — the shared
+   *  close-out of a pass, so processTurn and processTurnIncremental finish
+   *  identically. */
+  function finalizePassState(
+    passState: CompressionState,
+    inboundIds: string[],
+  ): CompressionState {
+    let deadRefs = passState.deadRefs;
+    if (deadRefs && deadRefs.length > 0) {
+      const inboundSet = new Set(inboundIds);
+      const kept = deadRefs.filter((ref) => {
+        const rawId = passState.messageRefs.byRef[ref];
+        return !(rawId !== undefined && inboundSet.has(rawId));
+      });
+      deadRefs = kept.length > 0 ? kept : undefined;
+    }
+    return { ...passState, lastPassIds: inboundIds, deadRefs };
+  }
+
+  // #9160: the incremental entry. The host hands this pass the FRESH TAIL
+  // only — the ledger seed is authoritative bytes the kernel must not
+  // reprocess (the #9136 seed-echo family: every full reprocess of the seed
+  // is a chance to drift the ledger's rows). Transform nodes run on the
+  // tail; the decision nodes (recommend) judge on ctx.ledgerView (the full
+  // view); assign-refs reads ctx.protectedSnapshot for the seed's
+  // protection sets; the global modules (prune / pre-transform-snapshot /
+  // absorb-hide / absorb-prompt) are omitted — between folds they have no
+  // work under the ledger.
+  function processTurnIncremental(
+    input: ProcessTurnIncrementalInput,
+  ): ProcessTurnResult {
+    const configErrors = validateConfig(input.config);
+    if (configErrors.length > 0) {
+      warn(
+        `[acp-kernel] Config validation warnings: ${configErrors.join("; ")}. Thresholds may not fire correctly.`,
+      );
+    }
+    const contentStore = input.contentStore ?? createContentStore();
+    const ctx: PipelineContext = {
+      config: input.config,
+      tokenCount: input.tokenCount,
+      tokenCountSource: input.tokenCountSource,
+      countTokens,
+      contentStore,
+      ledgerView: input.ledgerView,
+      protectedSnapshot: input.protectedSnapshot,
+    };
+    const initial: NodeIO = {
+      messages: input.messages,
+      state: input.state,
+      effects: { applyView: input.applyView },
+    };
+    const strategy: RenderStrategy = input.renderTags ?? "all";
+    const nodes = buildNodes(strategy, "incremental");
+    // #462: same snapshot discipline as the full pass — this pass's inbound
+    // is the tail, so lastPassIds tracks the tail (the seed never re-enters
+    // the input; reconcile-live-ids only ever renumbers tail instances).
+    const inboundIds = input.messages.map((m) => m.id);
+    const result = runPipeline(nodes, initial, ctx);
+    const state = finalizePassState(result.state, inboundIds);
+    const ccrEffect = result.effects.ccr as CcrEffect | undefined;
+    return {
+      messages: result.messages,
+      state,
+      nudge: result.effects.nudge,
+      terminalEscape: result.effects.terminalEscape,
+      truncationSkipped: result.effects.truncationSkipped,
+      reasoningBlankRefs: result.effects.reasoningBlankRefs,
       contentStore: ccrEffect?.store ?? contentStore,
     };
   }
@@ -1175,19 +1264,30 @@ export function createCore(ports: Ports = {}): CompressionCore {
 
   /** Build the pipeline node list for a given render strategy. "none" omits
    *  the render-refs node entirely; "all"/"text-only"/"text-plus-tool-result"
-   *  append a render-refs node bound to that strategy. */
-  function buildNodes(strategy: RenderStrategy): PipelineNode[] {
+   *  append a render-refs node bound to that strategy.
+   *  #9160: phase "incremental" omits the GLOBAL modules (prune,
+   *  pre-transform-snapshot, absorb-hide, absorb-prompt) — under the egress
+   *  ledger the seed rows are authoritative bytes between folds, prune's
+   *  covered set is a fold-time product (the fold records its own retire
+   *  rows), the view-latch source-of-truth is the ledger, and absorb is
+   *  retired on the plane. view-latch stays in the incremental list but is a
+   *  guaranteed no-op there (its source, preTransformMessages, is set only by
+   *  the omitted pre-transform-snapshot node). The default "all" list stays
+   *  byte-identical. */
+  function buildNodes(
+    strategy: RenderStrategy,
+    phase: "all" | "incremental" = "all",
+  ): PipelineNode[] {
     const base: PipelineNode[] = [
       reconcileLiveIdsNode,
       createStampTimestampsNode(timestampsOn),
       assignRefsNode,
       syncBlocksNode,
-      pruneNode,
-      preTransformSnapshotNode,
+      ...(phase === "incremental" ? [] : [pruneNode, preTransformSnapshotNode]),
       ccrStoreNode,
-      absorbHideNode,
-      absorbPromptNode,
+      ...(phase === "incremental" ? [] : [absorbHideNode, absorbPromptNode]),
       filterNode,
+      reasoningBlankNode,
       hideCompressCallsNode,
       viewLatchNode,
       createRecommendNode(warn),
@@ -1200,6 +1300,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
 
   return {
     processTurn,
+    processTurnIncremental,
     retrieve,
     applyCompression,
     defaultNodes,
@@ -1314,14 +1415,23 @@ const RESPONSES_TURN_SEPARATOR_ID_PREFIX = "acp_turn_sep_";
 const assignRefsNode: PipelineNode = {
   name: "assign-refs",
   run(io, ctx) {
+    // #9160: the incremental pass hands the tail to the transforms, so the
+    // seed-scanning collectors below have nothing to read — the host's
+    // stage-1 snapshot (computed over the full ledger view) is the hand-off.
+    // undefined = full pass: scan the input exactly as before.
+    const snap = ctx.protectedSnapshot;
     const hasProtection =
+      snap !== undefined ||
       ctx.config.protectedTools.length > 0 ||
       !!ctx.config.isToolProtected ||
       !!ctx.config.isMessageProtected ||
       (ctx.config.protectedLatestTools?.length ?? 0) > 0;
-    const latest = hasProtection
-      ? collectLatestProtected(io.messages, ctx.config)
-      : undefined;
+    const latest =
+      snap !== undefined
+        ? snap.latest
+        : hasProtection
+          ? collectLatestProtected(io.messages, ctx.config)
+          : undefined;
     // Refs keep the exact pre-#1947 layout for name-only patterns (a
     // protected call's unnamed result keeps a foldable ref; actual folding
     // paths pair via filterProtectedToolMessages). #1947 path patterns
@@ -1337,14 +1447,16 @@ const assignRefsNode: PipelineNode = {
     // context. Both halves are recognized here via the failed-call id set in
     // BOTH ref layouts (direct and path-pattern pairing), dialect-aware
     // through ctx.config.isCompressTool (MCP-lane forms).
-    const failedCompressCallIds = collectFailedCompressCallIds(
-      io.messages,
-      ctx.config,
-    );
+    const failedCompressCallIds =
+      snap !== undefined
+        ? snap.failedCompressCallIds
+        : collectFailedCompressCallIds(io.messages, ctx.config);
     const pathProtectedCallIds =
-      hasProtection && hasPathPatterns
-        ? collectProtectedToolCallIds(io.messages, ctx.config)
-        : undefined;
+      snap !== undefined
+        ? snap.pathProtectedCallIds
+        : hasProtection && hasPathPatterns
+          ? collectProtectedToolCallIds(io.messages, ctx.config)
+          : undefined;
     // Unrecoverable media (no stored bytes AND no re-access handle) rides
     // outside msg.text; folding one destroys it permanently with no restore
     // behind it (#1188/#2609), so those messages get a BLOCKED ref — never
@@ -1401,7 +1513,12 @@ const assignRefsNode: PipelineNode = {
 const syncBlocksNode: PipelineNode = {
   name: "sync-blocks",
   run(io, ctx) {
-    const synced = syncBlocks(io.messages, io.state);
+    // #9160: the incremental pass feeds only the fresh tail — block presence
+    // (and the tokenSnapshot prune below) must still see the FULL ledger
+    // view, or every block whose messages live in the seed would deactivate
+    // on every turn. The full pass leaves ledgerView unset → io.messages,
+    // byte-identical to pre-#9160.
+    const synced = syncBlocks(ctx.ledgerView ?? io.messages, io.state);
     advanceSurvival(synced.state, ctx.config.promotionThreshold);
     return { ...io, state: synced.state };
   },
@@ -1459,6 +1576,107 @@ const filterNode: PipelineNode = {
   },
 };
 
+// #9176: kernel-side twin of the host's #651 reasoning-drop pass
+// (src/reasoning-drop.ts dropCompressReasoningIds). Blanks (text -> "") the
+// oversized reasoning runs attached to CLOSED rounds -- the compress tool call
+// in the base scope, any closed round with `tail` -- so the reclaim rides with
+// the kernel output instead of a host post-pass. Unlike the host pass (which
+// removes the messages), this keeps them in the view with empty text. Pure,
+// idempotent, fail-safe (any error returns the input unchanged). Detection must
+// run BEFORE hide-compress-calls strips the compress anchors (#3222).
+function blankCompressReasoning(
+  messages: CoreMessage[],
+  isCompressTool: (name: string) => boolean,
+  threshold: number,
+  tailScope: boolean,
+): { messages: CoreMessage[]; blankedIds: Set<string> } {
+  if (messages.length === 0) return { messages, blankedIds: new Set() };
+  try {
+    const last = messages.length - 1;
+    const ids = new Set<string>();
+    const resultAt = new Map<string, number>();
+    for (let i = 0; i <= last; i++) {
+      const m = messages[i]!;
+      if (m.contentType === "tool-result" && typeof m.toolCallId === "string" && !resultAt.has(m.toolCallId)) {
+        resultAt.set(m.toolCallId, i);
+      }
+    }
+    // Contiguous reasoning run ending at k-1: the assistant text cores a turn
+    // emits between its reasoning and its closing core (openai wire order
+    // reasoning -> text -> tool_calls) are stepped over first; any other core
+    // ends the turn. null when there is no such run.
+    const runBefore = (i: number): number[] | null => {
+      let k = i;
+      while (k > 0 && messages[k - 1]!.contentType === "text" && messages[k - 1]!.role === "assistant") k--;
+      if (k === 0 || messages[k - 1]!.contentType !== "reasoning") return null;
+      const idx: number[] = [];
+      let j = k - 1;
+      while (j >= 0 && messages[j]!.contentType === "reasoning") { idx.push(j); j--; }
+      return idx;
+    };
+    const harvest = (i: number): void => {
+      const idx = runBefore(i);
+      if (idx === null) return;
+      let total = 0;
+      for (const k of idx) total += (messages[k]!.text ?? "").length;
+      if (total > threshold) for (const k of idx) ids.add(messages[k]!.id);
+    };
+    for (let i = 0; i <= last; i++) {
+      const m = messages[i]!;
+      if (m.contentType !== "tool-call" || typeof m.toolName !== "string" || !isCompressTool(m.toolName)) continue;
+      const ri = typeof m.toolCallId === "string" ? resultAt.get(m.toolCallId) : undefined;
+      if (ri === undefined || ri <= i || ri >= last) continue;
+      harvest(i);
+    }
+    // (#7144) tail scope: any closed round, not only compress turns.
+    if (tailScope) {
+      for (let i = 0; i <= last; i++) {
+        const m = messages[i]!;
+        if (m.contentType === "tool-call") {
+          const ri = typeof m.toolCallId === "string" ? resultAt.get(m.toolCallId) : undefined;
+          if (ri === undefined || ri <= i || ri >= last) continue;
+        } else if (m.contentType === "text") {
+          if (i >= last) continue;
+        } else {
+          continue;
+        }
+        harvest(i);
+      }
+    }
+    if (ids.size === 0) return { messages, blankedIds: ids };
+    return { messages: messages.map((m) => (ids.has(m.id) ? { ...m, text: "" } : m)), blankedIds: ids };
+  } catch {
+    // fail-safe: return the input unchanged rather than corrupt the view
+    return { messages, blankedIds: new Set() };
+  }
+}
+
+const reasoningBlankNode: PipelineNode = {
+  name: "reasoning-blank",
+  enabled: (_io, ctx) => ctx.config.reasoningBlank?.enabled === true,
+  run(io, ctx) {
+    const cfg = ctx.config.reasoningBlank!;
+    const threshold =
+      typeof cfg.threshold === "number" && Number.isFinite(cfg.threshold) && cfg.threshold >= 0
+        ? Math.floor(cfg.threshold)
+        : 2048;
+    const isCompress = ctx.config.isCompressTool ?? ((n: string) => n === "compress");
+    const blanked = blankCompressReasoning(io.messages, isCompress, threshold, cfg.tail === true);
+    // #9176: declare WHICH reasoning messages were blanked (as refs) so the
+    // host fold booking can map them to rids and exempt the resulting frozen-row
+    // U ops from the armed U-gate — they are the reclaim, not drift.
+    const refs: string[] = [];
+    if (blanked.blankedIds.size > 0) {
+      const byRaw = io.state.messageRefs.byRaw;
+      for (const id of blanked.blankedIds) {
+        const ref = byRaw[id];
+        if (typeof ref === "string") refs.push(ref);
+      }
+    }
+    return { ...io, messages: blanked.messages, effects: { ...io.effects, reasoningBlankRefs: refs } };
+  },
+};
+
 const hideCompressCallsNode: PipelineNode = {
   name: "hide-compress-calls",
   run(io, ctx) {
@@ -1494,8 +1712,12 @@ const hideCompressCallsNode: PipelineNode = {
 const createRecommendNode = (warn: WarnSink): PipelineNode => ({
   name: "recommend",
   run(io, ctx) {
+    // #9160: the incremental pass judges foldability on the FULL ledger view
+    // (ctx.ledgerView) — the tail-only input is never foldable on its own.
+    // undefined = judge on the input (the full pass, byte-identical).
+    const scan = ctx.ledgerView ?? io.messages;
     const protectedRefs = computeProtectedRefs(
-      io.messages,
+      scan,
       io.state,
       ctx.config,
       ctx.countTokens,
@@ -1504,9 +1726,9 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
     // runs on — the host's applyView when provided, else the pre-prune
     // original (#2663 integritySource), else the view itself.
     const screenArray =
-      io.effects.applyView ?? io.effects.originalMessages ?? io.messages;
+      io.effects.applyView ?? io.effects.originalMessages ?? scan;
     const contextRanges = buildCompressibleRanges(
-      io.messages,
+      scan,
       io.state,
       ctx.config,
       protectedRefs,
@@ -1684,7 +1906,16 @@ const emergencyTruncateNode: PipelineNode = {
     // BLOCKED is shared by protected messages, not a message identity (#5101).
     const latch = storedLatch.filter((entry) => entry.ref !== BLOCKED_REF);
     const liveRefs = new Set<string>();
-    for (const m of io.messages) {
+    // #9160: liveness is judged on the FULL view — on the incremental pass
+    // `ctx.ledgerView` carries the ledger seed, whose messages did NOT leave
+    // the view (they moved to the seed), so their latch entries survive.
+    // Truncation decisions still run on `io.messages` (the tail): re-clipping
+    // seed bytes would rewrite frozen ledger rows. This is the one node the
+    // issue table classifies FULL while the incremental phase runs it on the
+    // tail — deliberate: under ledger authority, re-clipping the seed is the
+    // unsafe direction (it rewrites frozen bytes). Full pass: ledgerView is
+    // unset → io.messages, byte-identical.
+    for (const m of ctx.ledgerView ?? io.messages) {
       const ref = io.state.messageRefs.byRaw[m.id];
       if (ref !== undefined && ref !== BLOCKED_REF) liveRefs.add(ref);
     }
