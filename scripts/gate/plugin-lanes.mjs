@@ -1084,6 +1084,29 @@ async function runLane(agent, recipe) {
       record(agent, `egress DB rows row-for-row (>=${marathonMinFolds} folds)`, a.status === 0, lines.slice(-2).join(" | ").slice(0, 200));
     }
   }
+  // ---- generic eg-mode DB calibration (any eg-on lane, not just fold marathons) ----
+  // User-enumerated eg-on invariants (eg<->state join, post-compression summary,
+  // nudge sanity, rid/op_seq density, U audit, misc reconciliation) run against ANY
+  // recorded egress session. Complements egress-db-assert.mjs (marathon rigor) and
+  // review-db-assert.mjs (review R1..R8). SKIPs (exit 2) when the plane was never
+  // recorded for this lane. Runs after the marathon verdict, before proxy teardown.
+  if (snapbaseOn()) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const egDbFile = path.join(ctx.laneDir, "xdg/data", dataDirNameFor(ctx.cand), "sessions", "index.db");
+    if (fs.existsSync(egDbFile)) {
+      const egA = spawnSync("node", [path.join(HERE, "eg-mode-assert.mjs"), egDbFile, "--json", ...(recipe.marathon ? ["--fold-workload"] : [])], { encoding: "utf8", timeout: 60_000 });
+      if (egA.status !== 2) {
+        let egSummary = "unparseable verdict";
+        try {
+          const j = JSON.parse(egA.stdout);
+          const fails = (j.checks || []).filter((c) => !c.skip && !c.pass);
+          const oks = (j.checks || []).filter((c) => !c.skip && c.pass);
+          egSummary = j.verdict + (fails.length ? " — " + fails.map((c) => c.name).join("; ") : " — all " + oks.length + " checks pass");
+        } catch {}
+        record(agent, "eg-mode DB calibration (generic eg-on assertions)", egA.status === 0, egSummary.slice(0, 300));
+      }
+    }
+  }
   if (ctx.proxy) { try { process.kill(-ctx.proxy.pid, "SIGKILL"); } catch {} }
   try { process.kill(-rec.pid, "SIGKILL"); } catch {}
   activeRec.delete(agent);
@@ -1344,6 +1367,23 @@ async function runReviewLane(agent, recipe) {
     } else {
       record(agent, "review ledger verdict (R1..R8)", false,
         sid.v ? `review-db-assert produced no verdict (exit ${v.status}): ${String(v.stdout || v.stderr || "").slice(0, 200)}` : "no session id — verdict impossible");
+    }
+  }
+  // ---- generic eg-mode DB calibration (user-enumerated eg-on invariants) ----
+  // Same generic eg<->state reconciliation as runLane: join, post-compression
+  // summary, nudge sanity, rid/op_seq density, U audit, misc. Complements the
+  // review R1..R8 verdict above. SKIPs (exit 2) when the plane never recorded.
+  if (snapbaseOn() && biliDb && fs.existsSync(biliDb)) {
+    const egA = spawnSync("node", [path.join(HERE, "eg-mode-assert.mjs"), biliDb, "--json"], { encoding: "utf8", timeout: 60_000 });
+    if (egA.status !== 2) {
+      let egSummary = "unparseable verdict";
+      try {
+        const j = JSON.parse(egA.stdout);
+        const fails = (j.checks || []).filter((c) => !c.skip && !c.pass);
+        const oks = (j.checks || []).filter((c) => !c.skip && c.pass);
+        egSummary = j.verdict + (fails.length ? " — " + fails.map((c) => c.name).join("; ") : " — all " + oks.length + " checks pass");
+      } catch {}
+      record(agent, "eg-mode DB calibration (generic eg-on assertions)", egA.status === 0, egSummary.slice(0, 300));
     }
   }
 }
@@ -1697,6 +1737,27 @@ function codexRolloutScan(codexHome) {
   return sid ? { sid, file } : null;
 }
 
+function codexLastAgentAnswer(codexHome) {
+  // The egress plane appends the delta-lane anchor (<bili-anchor rid="N">) as a
+  // separate assistant message, so codex's --output-last-message (and
+  // task_complete.last_agent_message) is the anchor, NOT the model's answer.
+  // Recover the answer from the session transcript: the last agent_message
+  // whose text is not a bili anchor.
+  const file = newestJsonl(path.join(codexHome, "sessions"), (n) => n.startsWith("rollout-"));
+  if (!file) return null;
+  let last = null;
+  try {
+    for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      let o; try { o = JSON.parse(line); } catch { continue; }
+      if (o && o.type === "event_msg" && o.payload && o.payload.type === "agent_message" && typeof o.payload.message === "string") {
+        if (!/^<bili-anchor\b/.test(o.payload.message.trim())) last = o.payload.message;
+      }
+    }
+  } catch {}
+  return last;
+}
+
 function claudeTranscriptScan(cfgDir) {
   // claude-code appends projects/<encoded-cwd>/<sessionId>.jsonl — one v4 UUID
   // per session, the same id it sends as x-claude-code-session-id (the harvest
@@ -1858,7 +1919,13 @@ export const RECIPES = {
       if (tag !== "t1") args.push("resume", "--last");
       args.push(prompt);
       const r = sh("codex", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
-      const final = fs.existsSync(out) ? fs.readFileSync(out, "utf8") : r.stdout;
+      // The egress plane's anchor rides as a separate assistant message, so
+      // --output-last-message is the anchor, not the answer. Prefer the
+      // transcript's last non-anchor agent message; fall back to the CLI's
+      // last-message file when the transcript yields nothing.
+      const answer = codexLastAgentAnswer(path.join(ctx.laneDir, "codex-home"));
+      const lastMessage = fs.existsSync(out) ? fs.readFileSync(out, "utf8") : r.stdout;
+      const final = answer !== null && answer.trim().length > 0 ? answer : lastMessage;
       return { ok: r.status === 0 && final.trim().length > 0, why: r.stderr.slice(-300) || `exit ${r.status}`, out: final };
     },
   },

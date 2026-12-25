@@ -61,7 +61,7 @@ import {
 import { egressPlaneGateOn, keepResponseId, renderNone as knobRenderNone } from "../knobs.js";
 import { stripDecisionReasoningFields } from "../nudge-decide.js";
 import { dedupeAdjacentOutputConfig } from "../dedupe-adjacent-output-config.js";
-import { appendSystemText, hardenOpenaiAssistantContent, strippedResponseIdWarning, systemToUser } from "../util.js";
+import { hardenOpenaiAssistantContent, strippedResponseIdWarning, systemToUser } from "../util.js";
 import { anthropicToolsCarryCacheControl, clientCacheControlsFromSidecars, computeAnthropicMessageMarks, countAnthropicSystemCacheControls, countAnthropicToolsCacheControls, pinClientMessageMarks, stampAnthropicSystemCacheControl } from "../loop/cache-control.js";
 import type { WireProtocol } from "../util.js";
 import { FORCE_TEXT_PROTOCOL, injectGoogleTool, injectOpenaiTool, injectResponsesTool, injectTool } from "./inject.js";
@@ -71,7 +71,6 @@ import {
     responsesToCoreWithToolImages as responsesToCore,
 } from "../responses-tool-output.js";
 import { repairResponsesAssistantOrdering } from "./responses-ordering.js";
-import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { getStore } from "../persist.js";
@@ -123,11 +122,12 @@ const googleAdapter: WireLaneAdapter = {
         let contents: GoogleContent[] = coreToGoogle(a.core as BiliMessage[], { model: a.model });
         if (a.nudgeText !== undefined) contents = appendGoogleNudge(contents, a.nudgeText, a.model);
         const src = a.parsed as GoogleRequestBody;
-        // #9229: flow-table authority — the booked system row renders as-is;
-        // the legacy path re-stitches client head + bili parts (unchanged).
-        const extraParts = a.systemParts.slice(a.clientSystem ? 1 : 0);
-        const legacyInstruction = extraParts.length > 0 ? { parts: a.systemParts.map((text) => ({ text })) } : src.systemInstruction;
-        const systemInstruction = a.flowSystem !== undefined ? { parts: [{ text: a.flowSystem }] } : legacyInstruction;
+        // #9229/#9376: flow-table authority — the system head renders as-is;
+        // "" (the table's truth: no system) renders NO instruction. The
+        // request's own instruction is never a source (#9376: no fallback) —
+        // every reachable "" state coincides with an absent instruction (a
+        // client-sent system books a table row before the render).
+        const systemInstruction = a.flowSystem.length > 0 ? { parts: [{ text: a.flowSystem }] } : undefined;
         return { ...src, contents, tools: a.tools, systemInstruction };
     },
     buildTools: (a: BuildToolsArgs) => {
@@ -159,7 +159,7 @@ const googleAdapter: WireLaneAdapter = {
         return sideBody;
     },
     buildPreparedExtra: (a: LanePreparedExtra) => ({
-        google: { system: a.clientSystem, model: a.model },
+        google: { model: a.model },
         renderTags: a.renderStrategy,
         attachedRetrievals: a.attachedRetrievals,
     }),
@@ -202,6 +202,7 @@ export function prepareGoogleCountTokens(
             protocol: "google",
             stream: false,
             compressInjected: false,
+            flowSystem: "",
         };
     } catch (err) {
         // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
@@ -215,6 +216,7 @@ export function prepareGoogleCountTokens(
             protocol: "google",
             stream: false,
             compressInjected: false,
+            flowSystem: "",
         };
     }
 }
@@ -310,25 +312,14 @@ const anthropicAdapter: WireLaneAdapter = {
         // [#2864] diagnostic: a signed thinking pair lost between inbound and
         // outbound is a replayable-asset violation worth one warn per episode.
         warnAnthropicThinkingPairs((src.messages ?? []) as unknown[], messages, a.log, a.session.id);
-        // #9229: flow-table authority — when the booked view carries the system
-        // row, its text IS the outbound head, rendered as-is. The table holds
-        // ONE flat string, so a client array head collapses to a single text
-        // block carrying the FIRST client cache_control (later blocks'
-        // breakpoints are not preserved — inherent to "render what the table
-        // says"). Without a booked row the legacy path applies: the client's
-        // head rides byte-exact (an array stays an array — never flattened,
-        // never mutated); bili's parts append as a trailing block.
-        let system: AnthropicRequestBody["system"];
-        if (a.flowSystem !== undefined) {
-            system = buildSystem(a.flowSystem, src.system);
-        } else {
-            const fresh = extractSystem(src.system) ?? "";
-            const head = a.clientSystem === fresh ? src.system : buildSystem(a.clientSystem, src.system);
-            const biliParts = a.systemParts.length > 0 && a.clientSystem !== "" && a.systemParts[0] === a.clientSystem
-                ? a.systemParts.slice(1)
-                : a.systemParts;
-            system = appendSystemText(biliParts.join("\n\n"), head);
-        }
+        // #9229/#9376: flow-table authority — the system head (the table's row
+        // when the table served the turn, else this turn's assembled head)
+        // renders as-is. The head is ONE flat string, so a client array head
+        // collapses to a single text block carrying the FIRST client
+        // cache_control (later blocks' breakpoints are not preserved —
+        // inherent to "render what the table says"). "" (the table's truth:
+        // no system) renders no system.
+        let system: AnthropicRequestBody["system"] = buildSystem(a.flowSystem, src.system);
         // #1637/#1876: stamp bili's fallback breakpoint — only when the client
         // does not manage its own caching (client marks win, never doubled).
         system = stampAnthropicSystemCacheControl(system, cm !== undefined && cm.marks !== undefined);
@@ -430,8 +421,9 @@ const openaiAdapter: WireLaneAdapter = {
     toWire: (a: ToWireArgs) => {
         const src = a.parsed as OpenAIRequestBody;
         let messages: OpenAIMessage[] = coreToOpenai(systemToUser(a.core as BiliMessage[], (m) => isRenderedSummaryMessage(m)));
-        // #9229: flow-table authority — the booked system row renders as-is.
-        messages = injectOpenaiSystem(messages, a.flowSystem !== undefined ? [a.flowSystem] : a.systemParts);
+        // #9229/#9376: flow-table authority — the system head is ONE part.
+        // "" (the table's truth: no system) injects nothing.
+        messages = injectOpenaiSystem(messages, a.flowSystem.length > 0 ? [a.flowSystem] : []);
         if (a.nudgeText !== undefined) messages = [...messages, { role: "user", content: a.nudgeText }];
         messages = hardenOpenaiAssistantContent(messages);
         const body: Record<string, unknown> = { ...src, messages, tools: a.tools };
@@ -462,7 +454,6 @@ const openaiAdapter: WireLaneAdapter = {
         return sideBody;
     },
     buildPreparedExtra: (a: LanePreparedExtra) => ({
-        openaiSystemText: a.clientSystem,
         renderTags: a.renderStrategy,
         reasoningBlank: a.reasoningBlank,
         attachedRetrievals: a.attachedRetrievals,
@@ -519,11 +510,23 @@ const responsesAdapter: WireLaneAdapter = {
         const laneState = a.laneState as ResponsesLaneState | undefined;
         const projection = laneState?.projection;
         const src = a.parsed as Record<string, unknown>;
+        // #9382: responses delta lane — on CONTINUE, render only the
+        // ledger-derived delta (the new items past the seed) and reference the
+        // observed upstream response id (previous_response_id). The conversation
+        // is chained upstream, so the system context (developer message) was
+        // established at CREATE and is NOT re-injected per delta (it would
+        // accumulate in the chain). The ordering repair is a full-view concern;
+        // the delta is appended verbatim. Undefined responsesDelta = the existing
+        // full protocol (untouched).
+        const delta = a.responsesDelta;
+        const isContinue = delta?.mode === "continue" && delta.tailFrom !== undefined;
         // #9121 ordering repair: re-mint the OUTBOUND-ONLY turn separators
         // against the original wire core (the record leg booked the pre-repair
         // core, so the separators live only on the wire view).
         let core = a.core;
-        if (laneState?.originalMessages) {
+        if (isContinue) {
+            core = (a.core as BiliMessage[]).slice(delta!.tailFrom);
+        } else if (laneState?.originalMessages) {
             core = repairResponsesAssistantOrdering(a.core, laneState.originalMessages).messages;
         }
         // core -> responses wire input (projection rebuild, or the bare form).
@@ -534,13 +537,18 @@ const responsesAdapter: WireLaneAdapter = {
             rebuiltInput = [{ type: "message", role: "user", content: rebuiltInput }];
         }
         rebuiltInput = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(rebuiltInput));
-        // developer message: the assembled system parts joined responses-style
-        // and injected at the head role. #9229: the booked flow-table system
-        // row renders as-is when present.
-        const devParts = a.flowSystem !== undefined ? [a.flowSystem] : a.systemParts.filter((s) => s && s.length > 0);
-        if (devParts.length > 0) {
-            const devContent = joinResponsesSystemSections(devParts);
-            rebuiltInput = injectResponsesDeveloperMessage(rebuiltInput as ResponseInputItem[], devContent, projection?.headRole ?? "developer");
+        // developer message: the system head injected at the head role.
+        // #9229/#9376: the flow-table system row renders as-is when the table
+        // served the turn. "" (the table's truth: no system) injects nothing.
+        // #9382: skip on a delta CONTINUE — the chained conversation already
+        // carries the system context from CREATE; re-injecting it per delta
+        // would accumulate. (Anthropic's threads lane strips BOTH `system` and
+        // `tools` on continue because the threads API fixes them at create
+        // time; here only the system/developer context is skipped — `tools`
+        // declarations are stateless in the responses API with no
+        // thread_unsupported_request equivalent, so they are kept.)
+        if (a.flowSystem.length > 0 && !isContinue) {
+            rebuiltInput = injectResponsesDeveloperMessage(rebuiltInput as ResponseInputItem[], a.flowSystem, projection?.headRole ?? "developer");
         }
         // nudge (decided by runLane, appended to the wire as a user turn).
         if (a.nudgeText) {
@@ -548,11 +556,34 @@ const responsesAdapter: WireLaneAdapter = {
         }
         const body: Record<string, unknown> = { ...src, input: rebuiltInput };
         if (a.tools !== undefined) body.tools = a.tools;
-        if (!keepResponseId()) {
+        // #9382: on a delta CONTINUE the wire reference is the observed upstream
+        // response id (the relay's recorded tail), overriding whatever the client
+        // sent. When the delta lane is ACTIVE the relay owns previous_response_id
+        // outright: CONTINUE carries the observed tail, CREATE means a fresh chain
+        // and must never carry one — the client's stale id (which survives the wire
+        // under ACP_KEEP_RESPONSE_ID) would nullify the relay's CREATE decision and
+        // chain onto a response the proxy just decided to abandon. So the
+        // ACP_KEEP_RESPONSE_ID knob does NOT apply to delta-lane turns; it only
+        // governs the full protocol (delta lane inactive).
+        if (delta !== undefined) {
+            if (isContinue && delta.previousResponseId !== undefined) {
+                body.previous_response_id = delta.previousResponseId;
+            } else {
+                delete body.previous_response_id;
+            }
+        } else if (!keepResponseId()) {
             const chainWarn = strippedResponseIdWarning(body.previous_response_id);
             if (chainWarn) a.log("warn", `[${a.session.id}] ${chainWarn}`);
             delete body.previous_response_id;
         }
+        // #9382: under the egress plane the responses protocol may chain via
+        // previous_response_id (the delta lane), which requires the upstream to
+        // persist the referenced response. Clients that send store=false (e.g.
+        // codex) would 404 on the chain ("Response with id ... not found").
+        // Force store=true so the response a later delta CONTINUE references is
+        // persisted. The client receives its response unchanged; only upstream
+        // storage is enabled.
+        if (egressPlaneGateOn()) body.store = true;
         delete body.instructions;
         return body;
     },
@@ -645,6 +676,7 @@ export function prepareResponsesCompact(
         protocol: "responses",
         stream: parsed.stream === true,
         compressInjected: false,
+        flowSystem: "",
         resetAfterSuccess: true,
     };
 }

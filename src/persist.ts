@@ -3981,12 +3981,16 @@ export class SessionStore {
         return ok;
     }
 
-    async persistForkSession(parentId: string, session: Session): Promise<void> {
+    async persistForkSession(parentId: string, session: Session, forkOpSeq?: number | null): Promise<void> {
         await this.ready();
         const record = buildRecord(session, this.liveStorageStamp);
         // No child ingest may precede this transaction: its first identities
         // must inherit the parent's absolute ledger, including retired slots.
-        const cloned = await this.shadow?.createForkAsync(parentId, toLegacyLike(session)) ?? false;
+        // #9302 / #9355: forkOpSeq is the op_seq watermark that defines the fork
+        // point (the egress ledger's cut boundary); null/undefined → whole-table
+        // copy (fork-to-now, or an egress-off parent with no ledger to cut). A
+        // number W → point fork: the child inherits the ledger as it stood at W.
+        const cloned = await this.shadow?.createForkAsync(parentId, toLegacyLike(session), forkOpSeq) ?? false;
         if (!cloned) {
             if (!this.flushSync(session)) throw new Error("fork persistence failed");
             return;
