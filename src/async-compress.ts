@@ -9,7 +9,7 @@
 // without touching a queued range. The outcome reaches the model once, as an
 // ephemeral carrier on its next request (same lifecycle as range restores).
 
-import { retrievedMessageId } from "acp-kernel";
+const RETRIEVED_ID_PREFIX = "acp_retrieved_";
 import type { ParsedRange, parseCompressInput } from "./compress-tool.js";
 import type { ExternalSummaryBatchResult, SummaryWork } from "./external-summary.js";
 import { describeExternalSummaryFailure, externalSummaryFailureAdvice } from "./external-summary.js";
@@ -85,9 +85,10 @@ function forget(job: AsyncJob, session: Session): void {
 
 /** Queue the outcome line for the model's next request — once per job. */
 function queueReceipt(session: Session, jobId: string, text: string): void {
-    const id = retrievedMessageId(`async_compress_${jobId}`);
-    if (session.pendingRetrievals.some((pending) => pending.ref === id)) return;
-    session.pendingRetrievals.push({ ref: id, tokens: 0, chars: text.length, queuedAt: Date.now(), ccr: false,
+    const id = `${RETRIEVED_ID_PREFIX}async_compress_${jobId}`;
+    const pending = (session.pendingRetrievals ??= []);
+    if (pending.some((entry) => entry.ref === id)) return;
+    pending.push({ ref: id, tokens: 0, chars: text.length, queuedAt: Date.now(), ccr: false,
         injection: { id, role: "user", contentType: "text", text } });
 }
 

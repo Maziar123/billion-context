@@ -191,6 +191,11 @@ export const LIVE_FILES = [
     // registered pid SIGKILL'd in t.after — no zone band is needed, the entry
     // is for the SPAWN_RE tripwire.
     "tests/hot-restart.test.ts",
+    // #7819 stopgap: CI hang watchdog + --test-timeout unit coverage
+    // (scripts/ci-watchdog.mjs). E2E cases spawn short-lived sleeper children
+    // and SIGKILL their own tree — registered for the SPAWN_RE tripwire alone,
+    // no zone band needed (nothing listens; kill targets only own children).
+    "tests/ci-watchdog.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;

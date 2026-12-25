@@ -71,12 +71,12 @@ test("#3000 e2e: a queued outcome rides the next CCR-off plugin forward once, th
         const session = listSessions().find((s) => s.id === conv);
         assert.ok(session, "plugin session exists");
         const id = "async_compress_actest01";
-        session.pendingRetrievals.push({ ref: id, tokens: 0, chars: OUTCOME.length, queuedAt: Date.now(), ccr: false,
+        (session.pendingRetrievals ??= []).push({ ref: id, tokens: 0, chars: OUTCOME.length, queuedAt: Date.now(), ccr: false,
             injection: { id, role: "user", contentType: "text", text: OUTCOME } });
         const turn2 = [...turn1, { role: "assistant", content: [{ type: "text", text: "working" }] }, { role: "user", content: "continue" }];
         await post(turn2);
         assert.equal(forwards[1]!.split("receipt-marker-3000").length - 1, 1, "the outcome rides the next forward exactly once");
-        assert.equal(session.pendingRetrievals.length, 0, "a delivered outcome leaves the carrier");
+        assert.equal((session.pendingRetrievals ?? []).length, 0, "a delivered outcome leaves the carrier");
         await post([...turn2, { role: "assistant", content: [{ type: "text", text: "done" }] }, { role: "user", content: "next" }]);
         assert.ok(!forwards[2]!.includes("receipt-marker-3000"), "never delivered twice");
     } finally {
