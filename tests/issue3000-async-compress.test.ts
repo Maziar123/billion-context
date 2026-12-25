@@ -169,6 +169,21 @@ test("#3000: a second call over a span a live job covers is refused with the job
     assert.equal(h.session.state.blocks.filter((block) => block.active).length, 1, "exactly one fold");
 });
 
+test("#3000/#8261: a range with no room to shrink is left out, and the summary still folds the range it was written for", async () => {
+    const h = await harness(true);
+    h.messages[0].text = RAW.slice(0, 90);
+    h.ctx.config.compress.minSummaryLength = 120;
+    const refs = h.session.state.messageRefs.byRaw;
+    const queued = await applyConfiguredCompression({ content: ["history-a", "history-b"].map((id) => ({ startId: refs[id], endId: refs[id] })) }, h.ctx);
+    assert.equal(queued.outcome, "queued", queued.text);
+    assert.match(queued.text, /, 1 range\(s\)\./);
+    h.release();
+    await h.commits[0];
+    const active = h.session.state.blocks.filter((block) => block.active);
+    assert.deepEqual(active.map((block) => block.effectiveMessageIds), [["history-b"]]);
+    assert.equal(h.calls(), 1, "no summary was paid for the range without room");
+});
+
 test("#3000: a range that left the conversation meanwhile is dropped, nothing folds (A2)", async () => {
     const h = await harness(true);
     await applyConfiguredCompression(rangeOf(h.session, "history-a"), h.ctx);
