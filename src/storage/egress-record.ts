@@ -1483,19 +1483,24 @@ function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0], delt
         // the sentinel rid 0 instead of the msgid constant.
         assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger, args.truncatedRids, args.reasoningBlankRids);
         // 2026-12-22 (owner ruling): pure full-duplicate-write assertion.
-        // #9134 (carried on the VIEW-recording contract only): `next` is the
-        // recording surface the assertion below inspects, and the
-        // reconcileEchoedOrphans contract is "the echoed prefix is cut away by
-        // rid, only the fresh tail enters". The delta contract
-        // (recordEgressTurnDelta, #9232) has no view product: its ops ARE the
-        // delta, and the armed U-gate above is its guard.
+        // #9134 (carried on the VIEW-recording contract only): a byte-faithful
+        // echo prefix preceding a fresh tail is not a full-duplicate rewrite,
+        // so cut those bound echoes before the assertion. A full resend with
+        // no fresh tail stays guarded, and an exempt U drift (#9232-3) keeps
+        // its bytes and faults. The delta contract (recordEgressTurnDelta,
+        // #9232) has no view product: its ops ARE the delta, and the armed
+        // U-gate above is its guard.
         if (!deltaMode) {
-            const prevRids = new Set<number>();
-            for (const row of prev) if (row.msgid !== EGRESS_SYSTEM_MSGID && typeof row.rid === "number" && row.rid >= 1) prevRids.add(row.rid);
-            next = next.filter((row) => {
-                if (row.msgid === EGRESS_SYSTEM_MSGID) return true;
-                return !(typeof row.rid === "number" && prevRids.has(row.rid));
-            });
+            const prevByRid = new Map<number, EgressViewRow>();
+            for (const row of prev) if (row.msgid !== EGRESS_SYSTEM_MSGID && typeof row.rid === "number" && row.rid >= 1) prevByRid.set(row.rid, row);
+            if (ops.some((op) => op.type === "I")) {
+                next = next.filter((row) => {
+                    if (row.msgid === EGRESS_SYSTEM_MSGID || typeof row.rid !== "number") return true;
+                    const prior = prevByRid.get(row.rid);
+                    if (prior === undefined || row.bytes === undefined || prior.bytes === undefined) return true;
+                    return !egressEchoContentEq(prior.bytes, row.bytes);
+                });
+            }
             assertNoFullDuplicateWrites(prev, next, args.reasoningBlankRids);
         }
     }
