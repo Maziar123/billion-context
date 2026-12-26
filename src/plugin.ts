@@ -75,6 +75,7 @@ function tailLooksTerminal(tail: string, protocol: WireProtocol | "responses"): 
         /"type"\s*:\s*"response\.(?:completed|failed|incomplete)"/.test(tail);
 }
 import { degenerateTurnWarning, endsWithAnnouncement, endsWithDraftClose, requestExpectsProseSummary } from "./degenerate-turn.js";
+import { noteZeroOutputTurn, clearZeroOutputTurn } from "./session-self-heal.js";
 import { getChangelog, latestChangelog, warmChangelogOnce } from "./web/changelog.js";
 import { warmBlogRefreshOnce } from "./web/blog-refresh.js";
 import { PANEL_BOX_FOOTER } from "./acp-panel.js";
@@ -2919,15 +2920,30 @@ export async function handlePluginTool(
                 // never fold against the processed outbound view, which on the
                 // Responses wire carries synthetic acp_turn_sep_* separators).
                 const egressSource = owner.metadata.egressAuthority === true ? egressOpLogSource(owner) : null;
-                if (owner.metadata.egressAuthority === true && (!egressSource || egressSource.length === 0)) {
-                    // #9052: the raw window's pre-record hash-id rows carry no rid —
-                    // they stay unstamped, so any range spanning them stays unattested.
-                    // Make the degradation visible instead of silent (rule 0).
-                    deps.log("warn", `[${owner.id}] [plugin] egress flow unavailable for the compress window — falling back to the raw plugin window; pre-record hash-id rows stay unstamped and ranges spanning them stay unattested`);
+                if (owner.metadata.egressAuthority === true) {
+                    // #9414: an egress session folds the rid-keyed normed flow,
+                    // NEVER the raw plugin window. The raw window (mem.original)
+                    // carries pre-record content-hash (h_) ids that never match
+                    // the rid-keyed flow, so folding it births blocks whose
+                    // coverage orphans the folded originals — the #9414
+                    // corruption. When the flow is empty there is nothing
+                    // canonical to fold: fold NOTHING this pass rather than
+                    // silently degrading to the hash-id window (rule 0 — no
+                    // silent fallback). The h_ block-coverage check
+                    // (egress-block.ts buildEgressBlockSnapshots) and the
+                    // birthed-without-D guard (egress-record.ts
+                    // recordEgressFoldDelta) are the write-boundary backstops.
+                    if (!egressSource || egressSource.length === 0) {
+                        deps.log("warn", `[${owner.id}] [plugin] egress flow empty for an egress session — folding nothing this pass (#9414: no raw-window fallback; the h_ block-coverage guard is the backstop)`);
+                        return [];
+                    }
+                    // #9052: the egress flow has each row's STRUCTURED rid baked
+                    // at source (stampFlowNumbers), so it comes back numbered.
+                    return egressSource;
                 }
-                const src = egressSource && egressSource.length > 0
-                    ? egressSource
-                    : (mem && mem.original.length > 0 ? mem.original : undefined);
+                // Non-egress sessions keep the raw window (#2627 split: never
+                // fold against the processed outbound view).
+                const src = mem && mem.original.length > 0 ? mem.original : undefined;
                 if (!src || src.length === 0) return undefined;
                 // #9052: the egress flow has each row's STRUCTURED rid baked
                 // at source (stampFlowNumbers), so it comes back numbered.
@@ -4133,7 +4149,18 @@ export async function pipePluginChatWithStrip(
             sawThinking,
             wire: `plugin-passthrough-${protocol}`,
         });
-        if (msg) loggerLog("warn", `${who}${msg}`);
+        // #9413: a zero-output terminal turn = the model never got the
+        // chance to act on the injected nudge — stamp it so the next
+        // self-heal evaluation holds the idle streak instead of booking an
+        // "ignored nudge" (the streak keeps its count, it just earns no
+        // credit). A healthy terminal clears the mark (covers the
+        // retry-succeeded shape).
+        if (msg) {
+            if (session) noteZeroOutputTurn(session);
+            loggerLog("warn", `${who}${msg}`);
+        } else if (session) {
+            clearZeroOutputTurn(session);
+        }
     };
     // #1368: parity with the proxy pipe's #361 detector (src/server.ts) — model
     // prose carrying tool-call-shaped XML (a call drafted as literal text) is
@@ -4965,9 +4992,13 @@ export async function pipePluginJsonlWithStrip(
             sawThinking: false,
             wire: "plugin-passthrough-commandcode",
         });
+        // #9413: zero-output stamp — see the chat-pipe twin above.
         if (msg) {
+            if (session) noteZeroOutputTurn(session);
             loggerLog("warn", msg);
             log?.(msg);
+        } else if (session) {
+            clearZeroOutputTurn(session);
         }
     };
     // Write back whatever prose the filters are still holding as synthetic
@@ -5584,7 +5615,13 @@ export async function pipePluginResponsesWithStrip(
             sawThinking: sawReasoning,
             wire: "plugin-passthrough-responses",
         });
-        if (msg) loggerLog("warn", `${who}${msg}`);
+        // #9413: zero-output stamp — see the chat-pipe twin above.
+        if (msg) {
+            if (session) noteZeroOutputTurn(session);
+            loggerLog("warn", `${who}${msg}`);
+        } else if (session) {
+            clearZeroOutputTurn(session);
+        }
     };
     // #2405(c): per-response strip total — see the chat-pipe twin above, incl.
     // the terminal/catch double-call guard.
