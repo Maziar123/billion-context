@@ -1771,7 +1771,11 @@ export class SessionStore {
             return session;
         }
         const envelope = this.loadEnvelope(id, meta);
-        if (!envelope) return null;
+        if (!envelope) {
+            const unified = this.loadUnified(id);
+            if (unified?.metadata?.["egressAuthority"] === true) return this.afterLoad(id, unified);
+            return null;
+        }
         // Legacy path — intentionally the ORIGINAL single buildSession(payload):
         // wrapping this in the toLegacyLike/viewToRecord adapter (like the
         // unified branch above) would run the record through a second
