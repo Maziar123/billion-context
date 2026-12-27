@@ -171,6 +171,13 @@ function staleReason(queued: QueuedRange, ctx: RewriteCtx, ids: ReadonlySet<stri
     return undefined;
 }
 
+/** Messages between the first and last covered one that the fold left out. */
+function leftOutInside(messages: RewriteCtx["messages"], covered: ReadonlySet<string>): string[] {
+    const first = messages.findIndex((message) => covered.has(message.id));
+    const last = messages.findLastIndex((message) => covered.has(message.id));
+    return first < 0 ? [] : messages.slice(first, last + 1).filter((message) => !covered.has(message.id)).map((message) => message.id);
+}
+
 /** Commit a READY job against `ctx` (caller holds the session lock). Returns
  *  the number of blocks created; a job commits at most once. */
 function commitAsyncJob(job: AsyncJob, ctx: RewriteCtx): number {
@@ -199,15 +206,21 @@ function commitAsyncJob(job: AsyncJob, ctx: RewriteCtx): number {
     // The kernel re-judges the surviving ranges as one batch. Only messages a
     // summary was written from may fold, so every other message is protected:
     // the recent zone moves on while the summary runs, and without this the
-    // span grows into a neighbour the zone used to hold back. A dropped range
-    // changes what its siblings may take, so judge again until none drops.
+    // span grows into a neighbour the zone used to hold back. A message the
+    // queued fold left out INSIDE its range (a protected tool's turn) is the
+    // exception: the kernel leaves it out again by the same rule, while an
+    // explicit protection cuts the fold short there (#3953) and strands the
+    // rest. Only a range that would now fold such a message gets it protected.
+    // Either change alters what siblings may take, so judge again until stable.
     let ok: ParsedRange[] = [];
     let survivors = candidates;
     let protectedMessageIds = new Set<string>();
+    const guarded = new Set<QueuedRange>();
     while (survivors.length > 0) {
         const state = ctx.session.state;
         const summarized = new Set(survivors.flatMap((c) => [...c.queued.coveredIds]));
-        protectedMessageIds = new Set(messages.filter((m) => !summarized.has(m.id)).flatMap((m) => state.messageRefs.byRaw[m.id] ?? []));
+        const inside = new Set(survivors.filter((c) => !guarded.has(c.queued)).flatMap((c) => leftOutInside(messages, c.queued.coveredIds)));
+        protectedMessageIds = new Set(messages.filter((m) => !summarized.has(m.id) && !inside.has(m.id)).flatMap((m) => state.messageRefs.byRaw[m.id] ?? []));
         const before = new Map(state.blocks.map((block) => [block.blockId, block.summary]));
         const preview = ctx.core.applyCompression({ messages, state, config: ctx.config, ranges: survivors.map((c) => c.queued.probe), protectedMessageIds });
         const fits = survivors.filter(({ queued }) => {
@@ -218,7 +231,10 @@ function commitAsyncJob(job: AsyncJob, ctx: RewriteCtx): number {
             ok = fits.map((c) => ({ ...c.queued.range, summary: c.summary, compressCallId: newExternalCallId() }));
             break;
         }
-        for (const c of survivors) if (!fits.includes(c)) dropped.push(`${c.queued.range.startRef}-${c.queued.range.endRef}: fold would cover a different span now`);
+        const misfits = survivors.filter((c) => !fits.includes(c));
+        const unguarded = misfits.filter((c) => !guarded.has(c.queued));
+        if (unguarded.length > 0) { for (const c of unguarded) guarded.add(c.queued); continue; }
+        for (const c of misfits) dropped.push(`${c.queued.range.startRef}-${c.queued.range.endRef}: fold would cover a different span now`);
         survivors = fits;
     }
     const droppedNote = dropped.length > 0 ? ` Dropped ${dropped.length}: ${dropped.join("; ")}.` : "";

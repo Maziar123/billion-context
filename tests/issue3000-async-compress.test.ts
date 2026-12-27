@@ -272,3 +272,40 @@ test("#3000: a neighbour the recent zone released meanwhile stays visible; the s
     assert.equal(active.length, 1, receipts(h.session)[0]);
     assert.deepEqual([...active[0].effectiveMessageIds].sort(), ["history-a", "history-b"], "nothing unsummarized folds");
 });
+
+/** Queue a range whose middle turn is protected, let the conversation move on, commit; returns the ids folded. */
+async function foldAroundProtectedTurn(protectedAtCommit: string[]): Promise<string[]> {
+    const h = await harness(true);
+    h.ctx.config.protectedTools = ["todo"];
+    const turn = (n: number, tool: string): CoreMessage[] => [
+        { id: `think-${n}`, role: "assistant", contentType: "reasoning", text: `Plan step ${n}.` },
+        { id: `call-${n}`, role: "assistant", contentType: "tool-call", toolName: tool, toolCallId: `t${n}`, text: "{}" },
+        { id: `result-${n}`, role: "tool", contentType: "tool-result", toolName: tool, toolCallId: `t${n}`, text: RAW },
+    ];
+    h.messages.splice(1, 1, ...turn(1, "read"), ...turn(2, "todo"), ...turn(3, "read"), { id: "history-b", role: "user", contentType: "text", text: RAW });
+    const refresh = (): void => {
+        h.session.state = h.ctx.core.processTurn({ messages: h.messages, state: h.session.state, config: h.ctx.config, tokenCount: 10000, renderTags: "text-only" }).state;
+    };
+    refresh();
+    const refs = h.session.state.messageRefs.byRaw;
+    const queued = await applyConfiguredCompression({ content: [{ startId: refs["history-a"], endId: refs["result-3"] }] }, h.ctx);
+    assert.equal(queued.outcome, "queued", queued.text);
+    h.messages.push({ id: "next-task", role: "user", contentType: "text", text: "Next task: write the report." });
+    refresh();
+    h.ctx.config.protectedTools = protectedAtCommit;
+    h.release();
+    await h.commits[0];
+    const active = h.session.state.blocks.filter((block) => block.active);
+    assert.equal(active.length, 1, receipts(h.session)[0]);
+    return [...active[0].effectiveMessageIds].sort();
+}
+
+test("#3000: a message the queued fold left out inside its range does not cut the fold short", async () => {
+    assert.deepEqual(await foldAroundProtectedTurn(["todo"]), ["call-1", "call-3", "history-a", "result-1", "result-3", "think-1", "think-3"]);
+});
+
+test("#3000: a message left out inside the range stays visible when its protection ends before the commit", async () => {
+    const folded = await foldAroundProtectedTurn([]);
+    assert.ok(folded.includes("history-a"));
+    assert.deepEqual(folded.filter((id) => id.endsWith("-2")), [], "nothing unsummarized folds");
+});
