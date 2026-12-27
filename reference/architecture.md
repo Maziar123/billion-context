@@ -116,6 +116,7 @@ billion-context/
 │   ├── chat-pack.ts              # Bundled chat prompt pack: relationship-first compress philosophy (#5319)
 │   ├── compress-tool.ts          # ACP tool surface — thin re-export from acp-kernel
 │   ├── async-compress.ts         # Plugin-route async compress (#3000): queue summary off-lock, revalidate ranges on commit, deliver the outcome as a one-shot ephemeral carrier
+│   ├── compress-result.ts        # Compress verdict record (#9570): the machine-readable applied/partial/refused code + block/token counts + wire callId riding the egress block-plane payload (success) and session_ext (every attempt), so a caller reads the table instead of matching receipt text
 │   ├── decompress-shared.ts      # Shared decompress logic + large-decompress tmp retention cap
 │   ├── fold-reconcile.ts         # Fold-anchor reconciliation for stable prefix cache
 │   ├── generation-boundary.ts    # Standing generation-boundary note for post-switch stale-ref residue (#4305)

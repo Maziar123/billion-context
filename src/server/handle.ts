@@ -34,6 +34,7 @@ import { getStore } from "../persist.js";
 import { enterSessionContext, log as loggerLog } from "../logger.js";
 import { isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
 import { attachClientEntrySections, attachCodexPromptForge, runClientEntry } from "./client-entry.js";
+import { wsAnchoredPayload } from "./snapshot-render.js";
 import { emitPreflightError } from "../stream-error.js";
 import { agentProviderRecipes } from "../agent-providers.js";
 import { affinityToken, claudeAnthropicPersonaOrderApplies, conversationHeaderSource, claudeSubagentAgentId, claudeSubagentSplit, claudeSubagentLaneTokenOf, clientConversationHeader, codexTurnIdentity, dshPersonaFingerprintApplies, instructionsFingerprintApplies, kimiMetadataUserId, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, preferZedThreadIdIdentity, qoderSideTaskConversation, zcodeMemoryConversation } from "../session-id.js";
@@ -3998,6 +3999,12 @@ async function handleRequest(
                         // byte-passthrough) — published here so the spine never
                         // reads a marker header.
                         noToolInject: wireFamily === "zed",
+                        // #4804 WS delta continuation: the responses-WS session
+                        // layer stamps the tail identitySig on the request it
+                        // synthesizes; resolve the wire symbol HERE (client
+                        // entry) and publish the neutral fact, so the spine
+                        // never reads a wire-transport marker (#9559).
+                        wsAnchoredTailSig: !pluginMode ? wsAnchoredPayload(req)?.tailSig : undefined,
                     });
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
@@ -4416,11 +4423,24 @@ async function handleRequest(
                           // 4th arg: explicit #9338 overflow-refold marker — this
                           // hook is the ONLY caller allowed to bypass the spent
                           // one-shot preflight gate (see preflightCompressIfNeeded).
-                          const next = await withSessionLock(session, () => runPreparedPipeline!(false, realWindow, true, true));
-                          if (!next || String(next.body) === String(pendingForward.body)) return null;
-                          pendingForward.body = next.body;
-                          pendingForward.prepared = next.prepared;
-                          return next;
+                          // #9568: "changed body" is not the resend trigger — a
+                          // RENDER drift (truncate-tools marker, nudge wording)
+                          // alone made forward() re-send a payload that shrank
+                          // zero tokens and burned a second upstream round-trip.
+                          // The refold must have COMMITTED a fold (compressionCount
+                          // grew) to justify the resend; the byte-compare stays as
+                          // the degenerate-case guard. The counter is read inside
+                          // the lock so a concurrent compress cannot be
+                          // misattributed to this refold.
+                          const outcome = await withSessionLock(session, async () => {
+                              const foldsBefore = session.state.stats?.compressionCount ?? 0;
+                              const r = await runPreparedPipeline!(false, realWindow, true, true);
+                              return { r, folded: (session.state.stats?.compressionCount ?? 0) > foldsBefore };
+                          });
+                          if (!outcome.r || !outcome.folded || String(outcome.r.body) === String(pendingForward.body)) return null;
+                          pendingForward.body = outcome.r.body;
+                          pendingForward.prepared = outcome.r.prepared;
+                          return outcome.r;
                       }
                     : undefined;
                 // #9392: the upstream rejected a delta CONTINUE because the
