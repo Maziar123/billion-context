@@ -1322,7 +1322,7 @@ function outOfRecommendedRanges(ranges: ParsedRange[], ctx: RewriteCtx): string[
     return offending;
 }
 
-export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: RewriteCtx, opts?: { loopTracking?: boolean }): ProxyToolResult {
+export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: RewriteCtx, opts?: { loopTracking?: boolean; protectedMessageIds?: Set<string> }): ProxyToolResult {
     // #2146: preflight overflow-compress is bili's OWN internal lane — its
     // failures have separate reporting (noteSkip) and must not arm the
     // model-facing circuit breaker on attempts the model never made.
@@ -1583,6 +1583,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             messages: ctx.compressMessages ?? ctx.messages,
             state: ctx.session.state,
             config: ctx.config,
+            ...(opts?.protectedMessageIds ? { protectedMessageIds: opts.protectedMessageIds } : {}),
         });
         const beforeIds = new Set(ctx.session.state.blocks.map((b) => b.blockId));
         const beforeSummaries = new Map(ctx.session.state.blocks.map((b) => [b.blockId, b.summary] as const));

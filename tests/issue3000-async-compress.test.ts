@@ -258,3 +258,17 @@ test("#3000: a job recorded before a restart is reported lost once, nothing fold
     assert.match(receipts(session)[0], /^\[Async compress acgone: lost/);
     assert.equal(session.metadata.asyncCompressJobs, undefined);
 });
+
+test("#3000: a neighbour the recent zone released meanwhile stays visible; the summarized messages still fold", async () => {
+    const h = await harness(true);
+    h.ctx.config.preserveRecentMessages = 1; // current-task is the recent zone while the call is queued
+    const refs = h.session.state.messageRefs.byRaw;
+    await applyConfiguredCompression({ content: [{ startId: refs["history-a"], endId: refs["current-task"] }] }, h.ctx);
+    h.messages.push({ id: "next-task", role: "user", contentType: "text", text: "Next task: write the report." });
+    h.session.state = h.ctx.core.processTurn({ messages: h.messages, state: h.session.state, config: h.ctx.config, tokenCount: 10000, renderTags: "text-only" }).state;
+    h.release();
+    await h.commits[0];
+    const active = h.session.state.blocks.filter((block) => block.active);
+    assert.equal(active.length, 1, receipts(h.session)[0]);
+    assert.deepEqual([...active[0].effectiveMessageIds].sort(), ["history-a", "history-b"], "nothing unsummarized folds");
+});

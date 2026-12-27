@@ -171,10 +171,6 @@ function staleReason(queued: QueuedRange, ctx: RewriteCtx, ids: ReadonlySet<stri
     return undefined;
 }
 
-function sameSet(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
-    return left.size === right.size && [...left].every((id) => right.has(id));
-}
-
 /** Commit a READY job against `ctx` (caller holds the session lock). Returns
  *  the number of blocks created; a job commits at most once. */
 function commitAsyncJob(job: AsyncJob, ctx: RewriteCtx): number {
@@ -200,21 +196,30 @@ function commitAsyncJob(job: AsyncJob, ctx: RewriteCtx): number {
         if (why) { dropped.push(`${queued.range.startRef}-${queued.range.endRef}: ${why}`); continue; }
         candidates.push({ index, queued, summary: result.summary });
     }
-    // The kernel re-judges the surviving ranges as one batch: each probe must
-    // still fold exactly the span it folded at queue time.
-    const ok: ParsedRange[] = [];
-    if (candidates.length > 0) {
+    // The kernel re-judges the surviving ranges as one batch. Only messages a
+    // summary was written from may fold, so every other message is protected:
+    // the recent zone moves on while the summary runs, and without this the
+    // span grows into a neighbour the zone used to hold back. A dropped range
+    // changes what its siblings may take, so judge again until none drops.
+    let ok: ParsedRange[] = [];
+    let survivors = candidates;
+    let protectedMessageIds = new Set<string>();
+    while (survivors.length > 0) {
         const state = ctx.session.state;
+        const summarized = new Set(survivors.flatMap((c) => [...c.queued.coveredIds]));
+        protectedMessageIds = new Set(messages.filter((m) => !summarized.has(m.id)).flatMap((m) => state.messageRefs.byRaw[m.id] ?? []));
         const before = new Map(state.blocks.map((block) => [block.blockId, block.summary]));
-        const preview = ctx.core.applyCompression({ messages, state, config: ctx.config, ranges: candidates.map((c) => c.queued.probe) });
-        for (const candidate of candidates) {
-            const blocks = preview.state.blocks.filter((block) => block.summary === candidate.queued.probe.summary && before.get(block.blockId) !== block.summary);
-            if (blocks.length === 0 || !sameSet(coveredIdsOf(blocks), candidate.queued.coveredIds)) {
-                dropped.push(`${candidate.queued.range.startRef}-${candidate.queued.range.endRef}: fold would cover a different span now`);
-                continue;
-            }
-            ok.push({ ...candidate.queued.range, summary: candidate.summary, compressCallId: newExternalCallId() });
+        const preview = ctx.core.applyCompression({ messages, state, config: ctx.config, ranges: survivors.map((c) => c.queued.probe), protectedMessageIds });
+        const fits = survivors.filter(({ queued }) => {
+            const covered = coveredIdsOf(preview.state.blocks.filter((block) => block.summary === queued.probe.summary && before.get(block.blockId) !== block.summary));
+            return covered.size > 0 && [...covered].every((id) => queued.coveredIds.has(id));
+        });
+        if (fits.length === survivors.length) {
+            ok = fits.map((c) => ({ ...c.queued.range, summary: c.summary, compressCallId: newExternalCallId() }));
+            break;
         }
+        for (const c of survivors) if (!fits.includes(c)) dropped.push(`${c.queued.range.startRef}-${c.queued.range.endRef}: fold would cover a different span now`);
+        survivors = fits;
     }
     const droppedNote = dropped.length > 0 ? ` Dropped ${dropped.length}: ${dropped.join("; ")}.` : "";
     if (ok.length === 0) {
@@ -226,7 +231,7 @@ function commitAsyncJob(job: AsyncJob, ctx: RewriteCtx): number {
         return 0;
     }
     const restoredBefore = new Set(ctx.session.state.blocks.filter((block) => block.restoredInline).map((block) => block.blockId));
-    const applied = applyRanges({ ...job.parsed, ranges: ok }, ctx, { loopTracking: false });
+    const applied = applyRanges({ ...job.parsed, ranges: ok }, ctx, { loopTracking: false, protectedMessageIds });
     for (const block of ctx.session.state.blocks) {
         if (restoredBefore.has(block.blockId) && !block.restoredInline) block.compressCallId = newExternalCallId();
     }
