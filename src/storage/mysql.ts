@@ -817,8 +817,8 @@ export class MysqlBackend implements StorageBackend {
                 "INSERT IGNORE INTO conversations (namespace, conversation_id, session_id, claimed_at) VALUES (?, ?, ?, ?)",
                 [s.namespace ?? "proxy", s.sessionId, s.sessionId, s.updatedAt],
             );
-            // #6785 step 7: orphans ride the orphan_blocks table (the column
-            // merges + migrates once, then retires) — same as the sqlite leg.
+            // #6785 step 7 / #5589-C: orphans ride the orphan_blocks table with
+            // replace semantics (same as the sqlite leg) and retire the column.
             await this.applyOrphanBlocksOn(c, s.sessionId, s.orphansJson ?? null);
             // #6785 step 8: row-backed kstate fields (state_fields table).
             await this.applyStateFieldsOn(c, s.sessionId, input.stateFields ?? {});
@@ -1322,45 +1322,45 @@ export class MysqlBackend implements StorageBackend {
                 if (rows[0].one_hash !== null && rows[0].one_hash !== undefined) await this.releaseContent(c, str(rows[0].one_hash));
                 await c.query("DELETE FROM blocks WHERE session_id = ? AND block_id = ?", [sessionId, blockId]);
             }
-            // #6785 step 7: the reaped-block journal lives in orphan_blocks
-            // now (same merge semantics as the column did — incoming wins on
-            // key collision, trimmed entries survive).
+            // #6785 step 7 / #5589-C: the reaped-block journal lives in
+            // orphan_blocks now with authoritative replace semantics.
             await this.applyOrphanBlocksOn(c, sessionId, orphanContents.size > 0 ? JSON.stringify(Object.fromEntries(orphanContents)) : null);
         });
     }
 
-    /** #6785 step 7 (MySQL twin of UnifiedStore.applyOrphanBlocks): merge
-     *  legacy column ∪ incoming onto the orphan_blocks table, upsert each
-     *  entry, then retire the column. */
+    /** #6785 step 7 (MySQL twin of UnifiedStore.applyOrphanBlocks):
+     *  #5589-C replace semantics — incoming is the authoritative orphan set;
+     *  rows no longer present are deleted (matching SQLite store.ts), and any
+     *  legacy orphans_json column is cleared once migrated. */
     private async applyOrphanBlocksOn(c: PoolConnection | Pool, sessionId: string, incomingJson: string | null): Promise<void> {
         const [col] = (await c.query("SELECT orphans_json FROM sessions WHERE session_id = ?", [sessionId])) as unknown as Row[][];
         const colRaw = col.length > 0 ? col[0].orphans_json : null;
         const hadColumn = colRaw !== null && colRaw !== undefined;
-        const all: Record<string, unknown> = {};
-        if (hadColumn) {
-            try {
-                const parsed = JSON.parse(str(colRaw)) as unknown;
-                if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) Object.assign(all, parsed as Record<string, unknown>);
-            } catch {
-                /* corrupt journal → start fresh */
-            }
-        }
+        const incoming: Record<string, unknown> = {};
         if (incomingJson !== null) {
             try {
                 const parsed = JSON.parse(incomingJson) as unknown;
-                if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) Object.assign(all, parsed as Record<string, unknown>);
+                if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) Object.assign(incoming, parsed as Record<string, unknown>);
             } catch {
-                /* corrupt incoming → keep existing only */
+                /* corrupt authoritative input → treat as an empty set */
             }
         }
-        if (Object.keys(all).length === 0 && !hadColumn && incomingJson === null) return; // steady state: nothing to merge, nothing to migrate (PR#6785 review)
-        for (const [blockId, view] of Object.entries(all)) {
+        const [existing] = (await c.query("SELECT block_id FROM orphan_blocks WHERE session_id = ?", [sessionId])) as unknown as Row[][];
+        if (Object.keys(incoming).length === 0 && !hadColumn && existing.length === 0) return; // steady state: nothing to write or delete
+        for (const [blockId, view] of Object.entries(incoming)) {
             const v = view as { one?: unknown; full?: unknown };
             await c.query(
                 "INSERT INTO orphan_blocks (session_id, block_id, one_json, full_json) VALUES (?, ?, ?, ?) " +
                 "ON DUPLICATE KEY UPDATE one_json = VALUES(one_json), full_json = VALUES(full_json)",
                 [sessionId, blockId, v.one === undefined ? null : JSON.stringify(v.one), JSON.stringify(v.full)],
             );
+        }
+        const incomingIds = new Set(Object.keys(incoming));
+        for (const row of existing) {
+            const blockId = str(row.block_id);
+            if (!incomingIds.has(blockId)) {
+                await c.query("DELETE FROM orphan_blocks WHERE session_id = ? AND block_id = ?", [sessionId, blockId]);
+            }
         }
         if (hadColumn) {
             await c.query("UPDATE sessions SET orphans_json = NULL WHERE session_id = ?", [sessionId]);
