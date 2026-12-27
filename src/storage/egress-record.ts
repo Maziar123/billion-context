@@ -74,6 +74,42 @@ export class EgressAuthorityRejectError extends Error {
     }
 }
 
+/** #9434 (rule 0 / #8991): the egress plane gate is ON but no op-log store is
+ * available (persistence disabled, sqlite sidecar missing, or a network
+ * backend). With a null store the codecs mint "" message ids that the kernel's
+ * assignRefs silently skips → empty session refs → compress/fold permanently
+ * broken, committed without any error. Refuse the turn loudly instead of
+ * degrading (rule 0). Thrown by the lane identity seam and the codex-compact
+ * forge; rethrown into the server funnel by the lane catch so the generic
+ * 502 "acp-proxy failure" — which would misattribute a deterministic config
+ * fault to upstream/transport — can never swallow it. */
+export class EgressStoreMissingError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "EgressStoreMissingError";
+    }
+}
+
+/** #9434 MINOR-2: honest store-missing diagnostic. The op-log store reads null for
+ *  two real reasons, which SessionStore.sidecarDownReason() distinguishes:
+ *  "sidecar-disabled" = a backend IS open but exposes no sqlite op-log lane — a
+ *  network backend (e.g. mysql) has no local sqlite sidecar by design;
+ *  "sidecar-missing" = no backend is open at all — persistence is disabled by
+ *  configuration, or the sqlite sidecar failed to open (transient, may recover on
+ *  its own). Prescribing "provide an op-log store" is wrong advice for either, so
+ *  the message names which case applies and points at the two real remedies —
+ *  inspect storage, or turn the plane off — instead of guessing. */
+export function egressStoreMissingMessage(
+    sessionId: string,
+    context: string,
+    sidecarDown: "sidecar-missing" | "sidecar-disabled",
+): string {
+    const state = sidecarDown === "sidecar-disabled"
+        ? "the configured storage backend exposes no sqlite op-log lane (a network backend such as mysql has no local sqlite sidecar by design)"
+        : "no op-log backend is open (persistence is disabled by configuration, or the sqlite sidecar failed to open and may recover on its own)";
+    return `[${sessionId}] ${context}: egress plane gated ON but ${state} — refusing to run with a broken identity model (rule 0 / #8991: no silent degradation). Inspect storage/sidecar status, or set BILI_ROLLOUT_EGRESS_PLANE=0 to disable the plane (#9434)`;
+}
+
 // #8098 (owner ruling 2026-12-02): the kernel content-hash id shape
 // (EGRESS_H_ROOT_RE) and the 400-class EgressIdentityFaultError now live in
 // egress-state.ts — the flow WRITE chokepoint throws them there (2026-12-09
@@ -102,7 +138,9 @@ export class EgressInvariantFaultError extends Error {
 // must attribute such a fault correctly ("egress recording failed") instead of
 // misreading it as an upstream/transport error. The throw site marks the error with
 // a WeakSet tag (no property pollution, identity survives rethrows); landing sites
-// check the tag. Only eg-mode faults are marked, so non-eg behavior is untouched.
+// check the tag. Only eg-mode faults are marked -- the applyRanges fold-booking
+// site (stream.ts, #9501) also marks, but it only runs for egress-authority
+// sessions -- so non-eg behavior is untouched.
 const egressRecordingFaults = new WeakSet<object>();
 export function markEgressRecordingFault(err: unknown): void {
     if (err !== null && (typeof err === "object" || typeof err === "function")) {

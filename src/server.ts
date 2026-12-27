@@ -171,7 +171,7 @@ import { BP_MAX, ROLLOUT_FEATURES, rolloutDecisions, rolloutInstallId, warnRollo
 import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
 import { FoundationRejectError } from "./snapshot/plane.js";
 import { ENV_FAULT_HEADER, EnvelopeRejectError } from "./server/envelope.js";
-import { EgressAuthorityRejectError, EgressInvariantFaultError, isEgressRecordingFault } from "./storage/egress-record.js";
+import { EgressAuthorityRejectError, EgressInvariantFaultError, egressStoreMissingMessage, EgressStoreMissingError, isEgressRecordingFault } from "./storage/egress-record.js";
 import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { DiscardedBodyError, IncrementalResendError } from "./server/egress-incremental.js";
 export { forward } from "./server/relay.js";
@@ -910,6 +910,23 @@ export async function startServer(opts: ProxyOptions, heldListener?: net.Server)
                 }
                 return;
             }
+            // #9434 (rule 0 / #8991): the egress plane is gated ON but no op-log
+            // store is available — a deterministic server-side config fault
+            // (persistence disabled, sqlite sidecar missing, or a network
+            // backend), NOT a transient upstream/transport problem. Loud 500 with
+            // egress attribution and a non-retryable class; never the generic 502
+            // "acp-proxy failure" below, which would misattribute it and imply a
+            // retryable outage (clients would retry-loop a permanent fault).
+            if (err instanceof EgressStoreMissingError) {
+                loggerLog("error", `[egress] store-missing refusal: ${err.message}${err.stack ? `\n${err.stack}` : ""}`);
+                if (!res.headersSent) {
+                    res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "store-missing" });
+                    res.end(JSON.stringify({ error: { message: err.message, type: "egress_store_missing" } }));
+                } else {
+                    res.end();
+                }
+                return;
+            }
             // #8098: a server-side egress hard-assertion fired (unauthorized U,
             // a D outside fold/reanchor) — a loud 500, never the generic
             // forward-on-client-bytes degrade.
@@ -968,8 +985,10 @@ export async function startServer(opts: ProxyOptions, heldListener?: net.Server)
             // (marked at its throw site via markEgressRecordingFault) is a hard
             // fault — a loud 500 with egress attribution, never the generic 502
             // "acp-proxy failure" below that misattributes it to upstream/transport.
-            // The marker is only ever set inside eg-mode catches, so this branch is
-            // eg-gated by construction. Mirrors the EgressInvariantFaultError branch.
+            // The marker is set inside eg-mode catches and at the applyRanges fold-booking
+            // site (stream.ts, #9501; egress-authority sessions only). The relay re-throws
+            // marked faults only under egressPlaneGateOn(), so this branch is reached only
+            // with the egress gate ON. Mirrors the EgressInvariantFaultError branch.
             if (isEgressRecordingFault(err)) {
                 loggerLog("error", `[egress] reply recording fault: ${err instanceof Error ? err.message : String(err)}${err instanceof Error && err.stack ? `\n${err.stack}` : ""}`);
                 if (!res.headersSent) {
@@ -3451,6 +3470,13 @@ export function prepareCountTokens(
 ): Prepared {
     const sessionId = session.id;
     try {
+        // #9434 MINOR-1: a read-only preview must not answer over a broken identity
+        // model while the main lane refuses the same session. Gate ON + no store →
+        // refuse loudly, consistent with the lane (this guard makes the
+        // egressPlaneGateOn() reads below equivalent to the lane's plane-active).
+        if (egressPlaneGateOn() && getStore().egressOpLogStore() === null) {
+            throw new EgressStoreMissingError(egressStoreMissingMessage(sessionId, "count_tokens preview", getStore().sidecarDownReason()));
+        }
         // #8949: thread the egress-plane flag so an idless body mints NO id
         // ("" = no identity yet, the retired acp_flow placeholder's role)
         // instead of an h_ content hash; stampEgressRids below stamps it to
@@ -3491,6 +3517,9 @@ export function prepareCountTokens(
     } catch (err) {
         // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
         if (err instanceof EgressFullTableLoadError) throw err;
+        // #9434 MINOR-1: the store-missing refusal is a hard fault too — propagate,
+        // never forward a preview computed over a broken identity model.
+        if (err instanceof EgressStoreMissingError) throw err;
         log("warn", `[${sessionId}] count_tokens prune failed, forwarding unchanged: ${String(err)}`);
         const fallback: AnthropicRequestBody = { ...parsed };
         delete (fallback as Record<string, unknown>).prompt_cache_key;
