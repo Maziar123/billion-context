@@ -24,14 +24,14 @@ import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcil
 import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { withBreakerRescueSuffix } from "../stream.js";
-import { acceptNativeCompactionBoundary, applyCompactionArchive, coveredRealHistoryIds, markDirty, type Session, type PendingRetrieval } from "../session.js";
+import { acceptNativeCompactionBoundary, applyCompactionArchive, coveredRealHistoryIds, markDirty, type Session } from "../session.js";
 import { takeNativeBoundaryFromRequest } from "../native-boundary.js";
 import { getStore } from "../persist.js";
 import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER } from "./envelope.js";
 import { ABSORB_TOOL_NAME, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
 import { absorbToolName } from "../absorb.js";
 import { buildBlockOpsSystemPrompt } from "acp-kernel";
-import { dropRetrievals, imageRescaleToolArmed } from "../store.js";
+import { bindAttachedRetrievals, dropRetrievals, imageRescaleToolArmed } from "../store.js";
 import { rulesEnabled } from "../rules-feature.js";
 import { conversationPromptSections, externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
@@ -175,7 +175,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let sysParts: string[] = [];
     let laneState: unknown;
     let cacheMarks: CacheMarksOutcome | undefined;
-    let attachedRetrievals: PendingRetrieval[] = [];
+    let attachedRefs: readonly string[] = [];
 
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
     try {
@@ -347,7 +347,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const { turn, egressMessages, egIncremental, willInjectNudge, emergencyPressureHeld } = pipeline;
         nudge = pipeline.nudge;
         processedMessages = pipeline.processedMessages;
-        attachedRetrievals = pipeline.attachedRetrievals;
+        attachedRefs = pipeline.attachedRefs;
         snapFlush = pipeline.snapFlush;
         nudgeStampsBefore = pipeline.nudgeStampsBefore;
         // #1637/#6861: cache-control marks — protocol-specific (anthropic only).
@@ -494,7 +494,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         }
     } catch (err) {
         if (preparedEgressHandle !== undefined) { clearEgressPending(preparedEgressHandle); preparedEgressHandle = undefined; }
-        if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
+        if (attachedRefs.length > 0) dropRetrievals(session, attachedRefs, "prepare failed; forwarded unprocessed");
         if (err instanceof EnvelopeRejectError) throw err;
         if (err instanceof EgressAuthorityRejectError) throw err;
         if (err instanceof EgressStoreMissingError) throw err;
@@ -570,8 +570,8 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const ack = buildAck(sessionId, egressPendingMaxRid);
         if (ack !== undefined) responseHeaders = { [ENV_ACK_HEADER]: ack };
     }
-    const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, laneDecisions, renderStrategy, clientSystem, model, parsed, attachedRetrievals: attachedRetrievals.length > 0 ? attachedRetrievals : undefined, reasoningBlank: undefined, cacheMarks, laneState, opts, upstreamOrigin };
-    return {
+    const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, laneDecisions, renderStrategy, clientSystem, model, parsed, reasoningBlank: undefined, cacheMarks, laneState, opts, upstreamOrigin };
+    const prepared = {
         body: JSON.stringify(rebuilt),
         parsedBody: rebuilt,
         session,
@@ -593,4 +593,6 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         surface,
         ...outA.buildPreparedExtra(extra),
     } as Prepared;
+    bindAttachedRetrievals(prepared, attachedRefs);
+    return prepared;
 }

@@ -18,7 +18,7 @@
 
 import { recordEgressTurnSafely, egressBlockLedgerFor, egressTruncationRids, egressKernelPass, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { registerEgressPending, migrateEgressPendingForRefold, type EgressPendingTurn } from "./egress-pending.js";
-import { syncCarrierRidsFromLedger, coveredRealHistoryIds, foldCoverage, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, snapshotMessages, restoreNudgeStamps, detectUnannouncedHistoryRewrite, applyCompactionArchive, markCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, absorbAbortedTurnGrowth, nudgeStampsOf, type NudgeStamps, type PendingRetrieval, type Session } from "../session.js";
+import { syncCarrierRidsFromLedger, coveredRealHistoryIds, foldCoverage, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, snapshotMessages, restoreNudgeStamps, detectUnannouncedHistoryRewrite, applyCompactionArchive, markCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, absorbAbortedTurnGrowth, nudgeStampsOf, type NudgeStamps, type Session } from "../session.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { recordConflict, dshNativeCompactionWitness } from "../conflict-watch.js";
@@ -333,7 +333,7 @@ interface RunCorePipelineResult {
     readonly decideFallbackOverride: boolean;
     readonly emergencyPressureHeld: boolean;
     readonly nudgeStampsBefore: NudgeStamps;
-    readonly attachedRetrievals: PendingRetrieval[];
+    readonly attachedRefs: readonly string[];
 }
 
 export async function runCorePipeline(inp: RunCorePipelineInputs): Promise<RunCorePipelineResult> {
@@ -439,15 +439,16 @@ export async function runCorePipeline(inp: RunCorePipelineInputs): Promise<RunCo
     reapOrphansLogged(session, msgs, log, sessionId);
 
     // #3000: plain carriers (async-compress outcomes) ride the next plugin-lane request.
-    const attachedRetrievals: PendingRetrieval[] = [];
+    let attachedRefs: string[] = [];
     if (pluginMode) {
-        attachedRetrievals.push(...snapshotPendingRetrievals(session));
-        if (attachedRetrievals.length > 0) processedMessages = [...processedMessages, ...attachedRetrievals.map((i) => i.injection)];
+        const attached = snapshotPendingRetrievals(session);
+        attachedRefs = attached.map((i) => i.ref);
+        if (attached.length > 0) processedMessages = [...processedMessages, ...attached.map((i) => i.injection)];
     }
     // (#9176) image rescale removed — the record leg writes the kernel view as-is.
     const egressMessages = processedMessages;
 
-    return { turn, egIncremental, nudge, processedMessages, egressMessages, snapFlush, willInjectNudge, decideTier1Arm, decideFallbackOverride, emergencyPressureHeld, nudgeStampsBefore, attachedRetrievals };
+    return { turn, egIncremental, nudge, processedMessages, egressMessages, snapFlush, willInjectNudge, decideTier1Arm, decideFallbackOverride, emergencyPressureHeld, nudgeStampsBefore, attachedRefs };
 }
 
 // ---------------------------------------------------------------------------

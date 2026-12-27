@@ -17,9 +17,9 @@ import { pluginAgentHeader } from "../plugin.js";
  * (sec-fetch-, x-stainless-, anthropic-, x-goog-), vendor wire headers (codex /
  * OpenAI, hop / tunnel), tracing (b3 / traceparent / tracestate), opencode
  * metadata, and bili's own protocol families (x-bili-pf-* watermark, x-zcode-*
- * memory attribution, x-bili-host-recovery-owner host truncation ownership,
- * x-bili-turn-id native per-dispatch correlation) have all been re-added; each
- * re-add is marked inline with the test / lane that proved it. What stays
+ * memory attribution, x-bili-host-recovery-owner host truncation ownership)
+ * have all been re-added; each re-add is marked inline with the test / lane
+ * that proved it. What stays
  * rejected are the genuinely legacy carriers the envelope supersedes
  * (x-bili-msg-ids, the x-bili-plugin-turn incremental marker) and headers with
  * no known consumer.
@@ -104,7 +104,6 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     "x-bili-ws-lane",
     "x-bili-native-boundary", // private plugin → proxy native-compaction boundary carrier (src/native-boundary.ts)
     "x-bili-host-recovery-owner", // #5951 OMP owns truncation recovery; relay.ts consumes it; headers.ts strips it before egress
-    "x-bili-turn-id", // #3329 native-lane per-dispatch correlation + #3304 direct-send guard; headers.ts strips it before egress
     // --- codex / OpenAI-compatible client wire headers ---
     // The real codex CLI stamps these on every request it makes to an
     // OpenAI-compatible endpoint (the bili proxy rides that wire on the pi

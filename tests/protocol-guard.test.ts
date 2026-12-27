@@ -145,7 +145,6 @@ test("allowlist keeps the consumed identity + plugin surfaces", () => {
         "x-bili-plugin-conversation",
         "x-bili-plugin-agent",
         "x-bili-host-recovery-owner",
-        "x-bili-turn-id",
         "x-session-id",
         "x-session-affinity",
         "x-opencode-session",

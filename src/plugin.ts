@@ -25,8 +25,9 @@ import { externalSummaryEnabled, externalSummaryMaxToolDurationMs, withExternalS
 import { salvageCompressArgs } from "./plugin-compress-salvage.js";
 import { absorbEnabled, effectiveAbsorbConfig, isProxyToolFor } from "./absorb.js";
 import { effectiveRulesEnabled, rulesEnabled } from "./rules-feature.js";
-import { executeProxyToolAsync, type LoopCtx } from "./loop/core.js";
+import { executeProxyToolAsync } from "./loop/core.js";
 import { buildMessageItemSequence, buildReasoningItemSequence } from "./loop/adapter-responses.js";
+import { buildPluginToolContext, makePluginAsyncCommitHost } from "./async-compress.js";
 import type { AsyncCommitHost } from "./stream.js";
 import type { ProxyToolResult } from "./proxy-tool-result.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
@@ -2802,97 +2803,12 @@ export async function handlePluginTool(
     delete args.conversation_id;
     const callId = typeof parsed.toolCallId === "string" ? parsed.toolCallId : `${PLUGIN_FOLD_CALLID_PREFIX}${Date.now().toString(36)}`;
     acquireInFlight(session);
-    const owner = session;
-    // Read the remembered snapshot UNDER the session lock: the model request
-    // rewrites remembered atomically under this same lock
-    // (rememberPluginMessages), so a racing tool call — or a later async
-    // compress commit (#3000) — sees a consistent state instead of a
-    // stale/empty window.
-    const toolCtx = (asyncCommit?: AsyncCommitHost): LoopCtx => {
-        const mem = owner.transient?.pluginMessages;
-        const rawMessages = mem ? (mem.processed.length > 0 ? mem.processed : mem.original) : (owner.pluginSnapshot ?? []);
-        return {
-            core: deps.core,
-            // #833: run proxy tools under the session's last resolved Config
-            // (same values the wire path used), not the base kernelConfig.
-            config: effectiveConfig(owner, deps.config),
-            // #9052: this raw window is tool CONTEXT, not the fold's attested
-            // input — the fold numbers its cores from compressMessages below,
-            // which is the egress flow with each row's STRUCTURED rid baked at
-            // source (stampFlowNumbers). A stamp here could only ever number
-            // rows the flow had already recorded, so this passes through as-is.
-            messages: rawMessages,
-            // #2627: compress against the RAW history, not the processed
-            // outbound view — on the Responses wire that view carries the
-            // synthetic acp_turn_sep_* ordering separators, which would be
-            // registered into new blocks' coverage and read back as
-            // permanent drift against the client's unchanged history
-            // (same split as the relay loop ctx).
-            compressMessages: (() => {
-                // #8841: on an egress session the remembered raw window
-                // (mem.original = the swap result) carries PRE-RECORD ids for
-                // the messages that joined the conversation after the last
-                // snapshot — the flow stores them as r<rid>, but the window
-                // still holds their content-hash id, so no id-keyed stamp can
-                // match them (the flow's STRUCTURED rid is baked at source —
-                // #9052), and the kernel treats those refs as dangling
-                // ("no longer back any visible message") and refuses any range
-                // spanning them. Read the normative post-record flow instead:
-                // the same dense, kernel-aligned conversation (r<rid> ids, no
-                // un-echoed capture rows) the fork identity source uses, so the
-                // compress visible set agrees with the kernel's live ref map.
-                // Non-egress sessions keep the raw window (the #2627 split:
-                // never fold against the processed outbound view, which on the
-                // Responses wire carries synthetic acp_turn_sep_* separators).
-                const egressSource = owner.metadata.egressAuthority === true ? egressOpLogSource(owner) : null;
-                if (owner.metadata.egressAuthority === true) {
-                    // #9414: an egress session folds the rid-keyed normed flow,
-                    // NEVER the raw plugin window. The raw window (mem.original)
-                    // carries pre-record content-hash (h_) ids that never match
-                    // the rid-keyed flow, so folding it births blocks whose
-                    // coverage orphans the folded originals — the #9414
-                    // corruption. When the flow is empty there is nothing
-                    // canonical to fold: fold NOTHING this pass rather than
-                    // silently degrading to the hash-id window (rule 0 — no
-                    // silent fallback). The h_ block-coverage check
-                    // (egress-block.ts buildEgressBlockSnapshots) and the
-                    // birthed-without-D guard (egress-record.ts
-                    // recordEgressFoldDelta) are the write-boundary backstops.
-                    if (!egressSource || egressSource.length === 0) {
-                        deps.log("warn", `[${owner.id}] [plugin] egress flow empty for an egress session — folding nothing this pass (#9414: no raw-window fallback; the h_ block-coverage guard is the backstop)`);
-                        return [];
-                    }
-                    // #9052: the egress flow has each row's STRUCTURED rid baked
-                    // at source (stampFlowNumbers), so it comes back numbered.
-                    return egressSource;
-                }
-                // Non-egress sessions keep the raw window (#2627 split: never
-                // fold against the processed outbound view).
-                const src = mem && mem.original.length > 0 ? mem.original : undefined;
-                if (!src || src.length === 0) return undefined;
-                // #9052: the egress flow has each row's STRUCTURED rid baked
-                // at source (stampFlowNumbers), so it comes back numbered.
-                // The raw-window fallback has no structured rid to bake — it
-                // passes through as-is (honestly unattested; ranges spanning
-                // its pre-record hash-id rows stay unattested).
-                return src;
-            })(),
-            session: owner,
-            log: (m) => deps.log("info", `[${owner.id}] [plugin] ${m}`),
-            ...(asyncCommit ? { asyncCommit } : {}),
-        };
-    };
-    // #3000: an async compress commits later under the lock, against the
-    // conversation as it stands then; the credit it frees is netted the same
-    // way as a synchronous fold's.
-    const asyncCommit: AsyncCommitHost = (commit) => withSessionLock(owner, () => {
-        const before = currentContextObservation(owner);
-        const creditBefore = owner.stats.compressCreditTokens ?? 0;
-        commit(toolCtx());
-        const creditDelta = (owner.stats.compressCreditTokens ?? 0) - creditBefore;
-        if (before && creditDelta !== 0) recordContextObservation(owner, Math.max(0, before.tokens - creditDelta), "estimate");
-        markDirty(owner);
+    const toolCtx = (host?: AsyncCommitHost) => buildPluginToolContext({
+        session, core: deps.core, baseConfig: deps.config,
+        log: deps.log,
+        asyncCommit: host,
     });
+    const asyncCommit = makePluginAsyncCommitHost({ session, buildCtx: toolCtx });
     let result: ProxyToolResult | undefined;
     try {
         result = await withSessionLock(session, async () => {

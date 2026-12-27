@@ -15,7 +15,7 @@ import type http from "node:http";
 import type { CompressionCore, Config, CoreMessage, PackSurface, Prompts, RenderStrategy, ToolPrompts } from "acp-kernel";
 import type { BiliMessage } from "acp-kernel/wire";
 import type { ProxyOptions } from "../config.js";
-import type { PendingRetrieval, Session } from "../session.js";
+import type { Session } from "../session.js";
 import type { Prepared } from "../server.js";
 import type { DecideConfig } from "../nudge-decide.js";
 import type { IncrAssembledView, IncrProbeHit } from "./egress-incremental.js";
@@ -219,8 +219,6 @@ export interface LanePreparedExtra {
     /** #1637/#6861/#2499: the cache-mark outcome handed to relay for the
      *  round-2 compress-loop rebuild (anthropic only). */
     cacheMarks?: CacheMarksOutcome;
-    /** #3000: plain carriers snapshotted onto THIS request's body. */
-    attachedRetrievals?: PendingRetrieval[];
     /** #9443: protocol-specific state carried from toCore (responses has the
      *  wire projection here); lets buildPreparedExtra surface it onto Prepared
      *  without the spine naming a protocol. Undefined on the other lanes. */

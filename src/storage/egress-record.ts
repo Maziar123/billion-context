@@ -1311,7 +1311,7 @@ function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0], delt
     // retired with the pin mechanism — it protected the dual-identity system
     // (client msgid pinned onto rows vs server rid). Row identity is the rid
     // alone now; buildEgressViewRows demotes hash ids to the "" sentinel.
-    let next = buildEgressViewRows(conversation, systemText);
+    const next = buildEgressViewRows(conversation, systemText);
     // #9121 (owner directive 2026-12-22): the flow table stores REAL HISTORY
     // ONLY. The Responses ordering repair's turn separators (acp_turn_sep_*)
     // are OUTBOUND-ONLY markers (src/turn-separator.ts: "exclude them
@@ -1506,27 +1506,11 @@ function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0], delt
         // in the gate body), and the gate's system-U exemption now keys on
         // the sentinel rid 0 instead of the msgid constant.
         assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger, args.truncatedRids, args.reasoningBlankRids);
-        // 2026-12-22 (owner ruling): pure full-duplicate-write assertion.
-        // #9134 (carried on the VIEW-recording contract only): a byte-faithful
-        // echo prefix preceding a fresh tail is not a full-duplicate rewrite,
-        // so cut those bound echoes before the assertion. A full resend with
-        // no fresh tail stays guarded, and an exempt U drift (#9232-3) keeps
-        // its bytes and faults. The delta contract (recordEgressTurnDelta,
-        // #9232) has no view product: its ops ARE the delta, and the armed
-        // U-gate above is its guard.
-        if (!deltaMode) {
-            const prevByRid = new Map<number, EgressViewRow>();
-            for (const row of prev) if (row.msgid !== EGRESS_SYSTEM_MSGID && typeof row.rid === "number" && row.rid >= 1) prevByRid.set(row.rid, row);
-            if (ops.some((op) => op.type === "I")) {
-                next = next.filter((row) => {
-                    if (row.msgid === EGRESS_SYSTEM_MSGID || typeof row.rid !== "number") return true;
-                    const prior = prevByRid.get(row.rid);
-                    if (prior === undefined || row.bytes === undefined || prior.bytes === undefined) return true;
-                    return !egressEchoContentEq(prior.bytes, row.bytes);
-                });
-            }
-            assertNoFullDuplicateWrites(prev, next, args.reasoningBlankRids);
-        }
+        // 2026-12-22 (owner ruling): pure full-duplicate-write assertion —
+        // guards the VIEW-recording contract (this entry, armed). The delta
+        // contract (recordEgressTurnDelta, #9232) has no view product: its
+        // ops ARE the delta, and the armed U-gate above is its guard.
+        if (!deltaMode) assertNoFullDuplicateWrites(prev, next, args.reasoningBlankRids);
     }
     // #7577 D3: stamp the first-observed wall clock on each I row BEFORE the
     // append — writeOps persists op.ts into the I row's payload. A msgid is

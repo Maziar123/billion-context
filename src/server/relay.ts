@@ -26,7 +26,7 @@ import { builtinCompatRoles, builtinRoleRestorePoints, withRestoredRoles } from 
 import { compressLoopAnthropicJson } from "../compress-loop-anthropic.js";
 import { compressLoopResponsesJson } from "../compress-loop-responses.js";
 import { resolveCompress } from "../compress-settings.js";
-import { commitRetrievals, dropRetrievals } from "../store.js";
+import { settleAttachedRetrievals } from "../store.js";
 import { findRoute, resolveDeclaredProtocol, resolveV1EgressDialect, type ProxyOptions } from "../config.js";
 import { makeContinuationRefetch } from "../degenerate-retry.js";
 import { dumpRejectedBody } from "../error-dump.js";
@@ -2106,10 +2106,8 @@ async function forwardCapturedInner(
     const { response: upstream, clearTimer: clearUpstreamTimer } = upstreamResult;
     // #3000: carriers attached to THIS request settle here — delivered on 2xx,
     // dropped otherwise so an outcome line never repeats on later turns.
-    if (prepared && prepared.attachedRetrievals && prepared.attachedRetrievals.length > 0) {
-        const aRefs = prepared.attachedRetrievals.map((i) => i.ref);
-        if (upstream.ok) commitRetrievals(prepared.session, aRefs);
-        else dropRetrievals(prepared.session, aRefs, `upstream HTTP ${upstream.status}`);
+    if (prepared) {
+        settleAttachedRetrievals(prepared, prepared.session, upstream.ok, `upstream HTTP ${upstream.status}`);
     }
     const respHeaders: Record<string, string> = {};
     const respConnNamed = connectionNamedHeaders(upstream.headers.get("connection") ?? undefined);

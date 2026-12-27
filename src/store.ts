@@ -50,3 +50,23 @@ export function dropRetrievals(session: Session, refs: Iterable<string>, _reason
     const reqSet = new Set(requested);
     session.pendingRetrievals = carrierOf(session).filter((p) => !reqSet.has(p.ref));
 }
+
+// #3000: keep per-request attached carrier refs off the shared lane types
+// (lane-converters.ts, lane-runtime.ts, Prepared) via a WeakMap keyed on the
+// Prepared object itself so concurrent requests on one session never clobber
+// each other.
+const pendingByPrepared = new WeakMap<object, string[]>();
+
+/** Bind the carrier refs snapshotted onto `prepared` for later settlement. */
+export function bindAttachedRetrievals(prepared: object, refs: readonly string[]): void {
+    if (refs.length > 0) pendingByPrepared.set(prepared, [...refs]);
+}
+
+/** Settle the carrier refs bound to `prepared` (called once by relay.ts). */
+export function settleAttachedRetrievals(prepared: object, session: Session, delivered: boolean, reason: string): void {
+    const refs = pendingByPrepared.get(prepared);
+    if (!refs || refs.length === 0) return;
+    pendingByPrepared.delete(prepared);
+    if (delivered) commitRetrievals(session, refs);
+    else dropRetrievals(session, refs, reason);
+}

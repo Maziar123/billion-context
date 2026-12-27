@@ -177,7 +177,6 @@ const googleAdapter: WireLaneAdapter = {
     buildPreparedExtra: (a: LanePreparedExtra) => ({
         google: { model: a.model },
         renderTags: a.renderStrategy,
-        attachedRetrievals: a.attachedRetrievals,
     }),
 };
 
@@ -437,7 +436,6 @@ const anthropicAdapter: WireLaneAdapter = {
             anthropicClientCacheControls: a.cacheMarks?.clientControls,
             renderTags: a.renderStrategy,
             reasoningBlank: a.reasoningBlank,
-            attachedRetrievals: a.attachedRetrievals,
         };
     },
 };
@@ -544,7 +542,6 @@ const openaiAdapter: WireLaneAdapter = {
     buildPreparedExtra: (a: LanePreparedExtra) => ({
         renderTags: a.renderStrategy,
         reasoningBlank: a.reasoningBlank,
-        attachedRetrievals: a.attachedRetrievals,
     }),
 };
 
@@ -799,7 +796,6 @@ const responsesAdapter: WireLaneAdapter = {
         return {
             renderTags: a.renderStrategy,
             reasoningBlank: a.reasoningBlank,
-            attachedRetrievals: a.attachedRetrievals,
             // #9441: the marker wire coalesces assistant text into a single delta
             // (the compress-loop rebuild needs one complete text); native streams
             // stay per-delta. Resolved here in the adapter from the route's declared

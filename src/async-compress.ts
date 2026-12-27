@@ -17,8 +17,11 @@ import { newExternalCallId } from "./external-summary-marker.js";
 import { compressAsyncOverride } from "./knobs.js";
 import { compressResult, type ProxyToolResult } from "./proxy-tool-result.js";
 import type { ExternalSummarySettings } from "./external-summary-settings.js";
-import type { Session } from "./session.js";
+import { currentContextObservation, recordContextObservation } from "./cache-ledger.js";
+import { egressOpLogSource } from "./egress-fold-booking.js";
+import { effectiveConfig, markDirty, withSessionLock, type Session } from "./session.js";
 import { applyRanges, recordExternalSummaryFailure, type AsyncCommitHost, type RewriteCtx } from "./stream.js";
+import type { Config, CoreMessage } from "acp-kernel";
 
 /** The part of ConfiguredSummaryPlan a job needs. */
 interface AsyncSummaryPlan {
@@ -257,6 +260,76 @@ export async function settleAsyncJobsForPreflight(ctx: RewriteCtx, signal?: Abor
     let created = 0;
     for (const job of live) created += commitAsyncJob(job, ctx);
     return created;
+}
+
+/** #3000 host helper: build the plugin-route tool context (shared between the
+ *  synchronous tool call and the deferred async commit) plus the asyncCommit
+ *  host wrapper that re-acquires the session lock and nets freed credit. */
+export function makePluginAsyncCommitHost(args: {
+    session: Session;
+    buildCtx: (asyncCommit?: AsyncCommitHost) => {
+        core: RewriteCtx["core"];
+        config: Config;
+        messages: CoreMessage[];
+        compressMessages: CoreMessage[] | undefined;
+        session: Session;
+        log: (msg: string) => void;
+        asyncCommit?: AsyncCommitHost;
+    };
+}): AsyncCommitHost {
+    const { session, buildCtx } = args;
+    return (commit) => withSessionLock(session, () => {
+        const before = currentContextObservation(session);
+        const creditBefore = session.stats.compressCreditTokens ?? 0;
+        commit(buildCtx());
+        const creditDelta = (session.stats.compressCreditTokens ?? 0) - creditBefore;
+        if (before && creditDelta !== 0) recordContextObservation(session, Math.max(0, before.tokens - creditDelta), "estimate");
+        markDirty(session);
+    });
+}
+
+/** #3000: build a fresh plugin-route compressMessages/LoopCtx snapshot for
+ *  deferred async commits without duplicating the upstream #9414/#8841 logic
+ *  in plugin.ts. */
+export function buildPluginToolContext(args: {
+    session: Session;
+    core: RewriteCtx["core"];
+    baseConfig: Config;
+    log: (level: "info" | "warn", msg: string) => void;
+    asyncCommit?: AsyncCommitHost;
+}): {
+    core: RewriteCtx["core"];
+    config: Config;
+    messages: CoreMessage[];
+    compressMessages: CoreMessage[] | undefined;
+    session: Session;
+    log: (msg: string) => void;
+    asyncCommit?: AsyncCommitHost;
+} {
+    const { session, core, baseConfig, log, asyncCommit } = args;
+    const mem = session.transient?.pluginMessages;
+    const rawMessages = mem ? (mem.processed.length > 0 ? mem.processed : mem.original) : (session.pluginSnapshot ?? []);
+    const compressMessages = (() => {
+        if (session.metadata.egressAuthority === true) {
+            const egressSource = egressOpLogSource(session);
+            if (!egressSource || egressSource.length === 0) {
+                log("warn", `[${session.id}] [plugin] egress flow empty for an egress session — folding nothing this pass (#9414: no raw-window fallback; the h_ block-coverage guard is the backstop)`);
+                return [];
+            }
+            return egressSource;
+        }
+        const src = mem && mem.original.length > 0 ? mem.original : undefined;
+        return src && src.length > 0 ? src : undefined;
+    })();
+    return {
+        core,
+        config: effectiveConfig(session, baseConfig),
+        messages: rawMessages,
+        compressMessages,
+        session,
+        log: (m) => log("info", `[${session.id}] [plugin] ${m}`),
+        ...(asyncCommit ? { asyncCommit } : {}),
+    };
 }
 
 /** Test seam: drop every job (no receipts). */
