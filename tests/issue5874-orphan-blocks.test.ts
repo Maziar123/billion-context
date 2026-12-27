@@ -134,7 +134,7 @@ test("orphan_blocks T2: steady-state re-ingest is a no-op; refresh updates in pl
     e.store.close();
 });
 
-test("orphan_blocks T3: legacy column migrates onto the table once, column retires", () => {
+test("orphan_blocks T3: authoritative ingest replaces orphan rows and retires legacy column (#5589-C)", () => {
     const e = env();
     e.store.ingestSession(planIngest(mkSession("sess-mig")), undefined, { completeLog: true });
     const db = e.raw();
@@ -142,14 +142,13 @@ test("orphan_blocks T3: legacy column migrates onto the table once, column retir
     db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run("sess-mig");
     ingest(e.store, mkSession("sess-mig", { one: null, full: { text: "NEW ORPHAN", count: 4 } }));
     const rows = db.prepare("SELECT block_id, full_json FROM orphan_blocks WHERE session_id = ? ORDER BY block_id").all("sess-mig") as { block_id: string; full_json: string }[];
-    assert.deepEqual(rows.map((r) => r.block_id), ["b-gone", "b-old"]);
+    assert.deepEqual(rows.map((r) => r.block_id), ["b-gone"]);
     assert.equal(JSON.parse(rows[0].full_json).text, "NEW ORPHAN");
-    assert.equal(JSON.parse(rows[1].full_json).text, "LEGACY ORPHAN");
     const col = db.prepare("SELECT orphans_json FROM sessions WHERE session_id = ?").get("sess-mig") as { orphans_json: string | null };
     assert.equal(col.orphans_json, null);
-    const merged = e.store.getOrphanViews("sess-mig");
-    assert.ok(merged !== null && Object.keys(merged).length === 2);
-    assert.equal(JSON.parse(JSON.stringify(merged!["b-old"].full)).text, "LEGACY ORPHAN");
+    const replaced = e.store.getOrphanViews("sess-mig");
+    assert.ok(replaced !== null && Object.keys(replaced).length === 1);
+    assert.equal(replaced!["b-old"], undefined);
     e.store.close();
 });
 

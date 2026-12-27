@@ -1306,9 +1306,8 @@ export class UnifiedStore {
      *  every sampled verify flagged them ([diverged: blockContents]) until
      *  escalation froze the envelope with no save path able to clear the
      *  journal (field evidence S6, v0.1.212 Codex Desktop). Rows the plan no
-     *  longer carries are deleted; the legacy orphans_json column migrates
-     *  onto the table on first ingest and is then cleared. Returns null: the
-     *  column is deprecated. */
+     *  longer carries are deleted; any legacy orphans_json column is cleared
+     *  once observed. Returns null: the column is deprecated. */
     private applyOrphanBlocks(sessionId: string, incomingJson: string | null): null {
         const existing = this.db
             .prepare("SELECT block_id, one_json, full_json FROM orphan_blocks WHERE session_id = ?")
