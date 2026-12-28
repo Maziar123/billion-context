@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInitialState } from "acp-kernel";
 import { SessionStore } from "../src/persist.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
 import type { Session } from "../src/session.ts";
 import { rmrf } from "./tmp-rm.ts";
@@ -58,14 +59,14 @@ test("shadow mode loads an egress-on session from unified store when no JSON env
             lastModel: "test-model",
             reportedWindow: 1_000_000,
         });
-        recordEgressTurn({
+        recordEgressTurn(planEgressTurn({
             store: opStore,
             sessionId: s.id,
             prev: undefined,
             conversation: [{ id: "", role: "user", contentType: "text", text: "hello" }],
             systemText: "sys",
             nowMs: Date.now(),
-        });
+        }));
         opStore.ensureEgressIdentity({
             sessionId: s.id,
             parentSessionId: null,
