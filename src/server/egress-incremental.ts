@@ -289,7 +289,8 @@ export interface IncrGate {
     /** #7857: true when the request carries a client conversation identity
      *  header. false = un-identified — the probe gate-misses (unless a
      *  prompt_cache_key is present) and the legacy full parse serves it.
-     *  Optional: unit tests and the streaming path omit it and stay armed. */
+     *  Optional: only unit tests omit it and stay armed — both production
+     *  call sites (streaming and non-streaming) pass it. */
     readonly hasIdentity?: boolean;
 }
 
@@ -642,7 +643,7 @@ export function probeFromScan(opts: {
     // reads the parsed conversation (chain advisories, codex/DSh compaction
     // guards, foreign-ACP advisory). Deferring also breaks the content-
     // fingerprint identity for such clients. Strict === false so unit tests
-    // and the streaming path (which omit hasIdentity) stay armed.
+    // (which omit hasIdentity) stay armed; both production call sites pass it.
     if (gate.hasIdentity === false) {
         const pckSpan = view.fieldSpans.get("prompt_cache_key");
         let pck = "";
@@ -671,10 +672,23 @@ export function probeFromScan(opts: {
     // anchored body is a model echo / mid-history artifact, not the #1683
     // carrier case, so it must NOT gate-miss here.
     if (anchors.length === 0) {
-        const lastMsgSpan = view.messageSpans[view.messageSpans.length - 1];
-        if (lastMsgSpan !== undefined && body.sliceText(lastMsgSpan.start, lastMsgSpan.end).includes("<bili-chain")) {
-            loggerLog("warn", "[incr] body carries a <bili-chain> checkpoint carrier with no anchor — keeping the full-parse path so the chain check runs on the parsed conversation (#1683)");
-            return null;
+        // The carrier is the trailing element, EXCEPT a trailing
+        // compaction_trigger is transparent to the carrier slot — the stamp
+        // inserts BEFORE it (#283 keeps the trigger last), so recognition must
+        // look past it (mirrors trailingUserHitsResponses /
+        // insertCheckpointCarrier: responses `[… user(carrier), trigger]`).
+        // Checking the last two spans covers that shape for every protocol;
+        // the false-positive direction is safe — a literal <bili-chain on an
+        // ANCHORLESS body only means a full parse, which loses nothing (the
+        // prefix lives in the body, not a ledger, precisely because there is no
+        // anchor). An ANCHORED body never reaches here.
+        const carrierSpans = view.messageSpans;
+        for (let ci = Math.max(0, carrierSpans.length - 2); ci < carrierSpans.length; ci++) {
+            const cs = carrierSpans[ci];
+            if (cs !== undefined && body.sliceText(cs.start, cs.end).includes("<bili-chain")) {
+                loggerLog("warn", "[incr] body carries a <bili-chain> checkpoint carrier with no anchor — keeping the full-parse path so the chain check runs on the parsed conversation (#1683)");
+                return null;
+            }
         }
     }
 
@@ -1437,7 +1451,7 @@ function assembleBootstrapView(opts: {
         // concurrent-writer race — another turn commits rows between the caller's
         // ledgerEmpty read and this re-read. Proceed with a loud warn: the resent
         // conversation re-books over the concurrent rows (the #9604 fold-echo
-        // exposure, addressed on branch fix/9604-fold-echo-incremental).
+        // exposure, addressed on PR #9644 (bootstrap-continuation)).
         log("warn", "[incr] bootstrap against a non-empty ledger (" + view.length + " row) — concurrent-writer race; recording the resent conversation as a continuation, re-book exposure auditable via #9604");
     }
     const rawTailArray = parseTailElements(hit.body, hit.elementSpans, hit.arrayKey);
@@ -1570,7 +1584,7 @@ export function tryAssembleIncrView(opts: {
         // genuinely EMPTY ledger is handled above (assembleBootstrapView; the
         // first-booking ruling stays intact). A DISCARDED body fails closed in
         // the full parse too (its bytes are gone there as well).
-        log("warn", "[incr] bootstrap hit against a non-empty/unreadable ledger — client resent whole history with no anchor and no model reply; the record leg cannot reconcile un-stamped re-sends, falling back to the legacy full-parse path (#1637). NOTE: the full-parse path does not bypass the egress ledger, so fold-retired echoes can re-book under new rids (#9604) — the fix lives on unmerged branch fix/9604-fold-echo-incremental; until it lands this exposure is auditable only via this warn.");
+        log("warn", "[incr] bootstrap hit against a non-empty/unreadable ledger — client resent whole history with no anchor and no model reply; the record leg cannot reconcile un-stamped re-sends, falling back to the legacy full-parse path (#1637). NOTE: the full-parse path does not bypass the egress ledger, so fold-retired echoes can re-book under new rids (#9604) — the fix lives on PR #9644 (bootstrap-continuation); until it lands this exposure is auditable only via this warn.");
         return undefined;
     }
     // #9496/#8994 rule 0: an anchored or anchor-lost body against a NON-empty
