@@ -975,7 +975,12 @@ async function handleRequest(
                     hasIdentity: (clientConversationHeader(req.headers) ?? "").trim() !== "",
                 })
                 : null;
-            if (incrResult !== null) {
+            // A bootstrap hit (no anchor, no model reply) is a first turn: the
+            // body holds the whole conversation and the streaming read, which
+            // only slides past a resolved anchor, dropped none of it. Arming it
+            // would null-mark the conversation for every body-level reader
+            // (side-request detection, standing prompt, nudge, size gate).
+            if (incrResult !== null && incrResult.hit.bootstrap !== true) {
                 incrHit = incrResult.hit;
                 parsed = incrResult.synth;
                 bodyParseDeferred = true;
@@ -1046,7 +1051,8 @@ async function handleRequest(
                 bodyText,
                 gateOn: egressPlaneGateOn(),
             });
-            if (incrResult !== null) {
+            // Same rule as the streamed arm: a first turn keeps the full parse.
+            if (incrResult !== null && incrResult.hit.bootstrap !== true) {
                 incrHit = incrResult.hit;
                 parsed = incrResult.synth;
                 bodyParseDeferred = true;
