@@ -1600,6 +1600,8 @@ export function tryAssembleIncrView(opts: {
         // genuinely EMPTY ledger is handled above (assembleBootstrapView; the
         // first-booking ruling stays intact). A DISCARDED body fails closed in
         // the full parse too (its bytes are gone there as well).
+        // Our fork differs from upstream #9604 here: upstream answers this shape
+        // with an error, which would 500 a client that is answered today.
         log("warn", "[incr] bootstrap hit against a non-empty/unreadable ledger — client resent whole history with no anchor and no model reply; the record leg cannot reconcile un-stamped re-sends, falling back to the legacy full-parse path (#1637). NOTE: the full-parse path does NOT bypass the egress ledger. A post-fold resend that re-declares a fold-retired rid collides with the frozen dup-write assert (#9590) and fails the request hard (500 EgressInvariantFaultError); an un-stamped echo that mints a fresh rid re-books silently (#9604). Both are addressed on PR #9644 (bootstrap-continuation), which matches echoed rows against the append-only flow and books only the fresh tail.");
         return undefined;
     }
