@@ -978,6 +978,19 @@ test("tryAssemble(#9496): anchor-lost + NO issued anchor -> cuts at the LIVE for
     assert.deepEqual(v.core.map((m) => m.text), ["hello", "world", "third"]);
 });
 
+test("tryAssemble(#9496): anchor-lost + NO issued anchor + NO live stamp -> undefined (full parse, nothing to cut from)", () => {
+    const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req")];
+    const replies = [
+        { role: "assistant", content: resContentNoAnchor(9, "world") }, // the stamp names a row the ledger does not hold
+        { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "add", arguments: "{}" } }] },
+    ];
+    for (const reply of replies) {
+        const hit = anchorLostHitFrom(openaiBody([{ role: "user", content: "hello" }, reply, { role: "user", content: "third" }]));
+        const v = tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: undefined });
+        assert.equal(v, undefined);
+    }
+});
+
 test("tryAssemble(#9496): anchor-lost + issued anchor -> assembles from the fork, NO silent full parse", () => {
     // The ledger DID issue an anchor (lastAnchorRid=2) but the body carries none:
     // a TRUE anchor-loss (the client stripped the think-channel anchor). The

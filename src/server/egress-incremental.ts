@@ -1576,15 +1576,15 @@ export function tryAssembleIncrView(opts: {
     // non-retryable), exactly as the caller's fullText() did before.
     // A view-read failure is NOT treated as empty: the assembler re-reads and
     // throws loudly (rule 0 — never guess the ledger state).
-    let ledgerEmpty: boolean | undefined;
+    let ledger: EgressViewRow[] | undefined;
     try {
-        ledgerEmpty = st.egressStateView(sessionId).length === 0;
+        ledger = st.egressStateView(sessionId);
     } catch (err) {
         // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
         if (err instanceof EgressFullTableLoadError) throw err;
-        ledgerEmpty = undefined;
+        ledger = undefined;
     }
-    if (ledgerEmpty === true) {
+    if (ledger !== undefined && ledger.length === 0) {
         return assembleBootstrapView({ hit: incrHit, st, sessionId, log });
     }
     if (incrHit.bootstrap === true) {
@@ -1601,6 +1601,15 @@ export function tryAssembleIncrView(opts: {
         // first-booking ruling stays intact). A DISCARDED body fails closed in
         // the full parse too (its bytes are gone there as well).
         log("warn", "[incr] bootstrap hit against a non-empty/unreadable ledger — client resent whole history with no anchor and no model reply; the record leg cannot reconcile un-stamped re-sends, falling back to the legacy full-parse path (#1637). NOTE: the full-parse path does NOT bypass the egress ledger. A post-fold resend that re-declares a fold-retired rid collides with the frozen dup-write assert (#9590) and fails the request hard (500 EgressInvariantFaultError); an un-stamped echo that mints a fresh rid re-books silently (#9604). Both are addressed on PR #9644 (bootstrap-continuation), which matches echoed rows against the append-only flow and books only the fresh tail.");
+        return undefined;
+    }
+    // #9496: no <bili-anchor> in the body, none ever ISSUED to this session and
+    // no live row for the fork's stamp: the client cannot have stripped an anchor
+    // (a whole-history resend, e.g. after a bare tool call) and there is no cut
+    // to assemble from. The full parse loses nothing; #9633 retired it with the
+    // other full parses, answering every such next turn with a 500.
+    if (incrHit.anchorLost === true && lastAnchorRid === undefined && ledger !== undefined && !ledger.some((row) => row.rid === incrHit.anchorLostRid)) {
+        log("warn", "[incr] anchor-lost hit with no issued anchor and no live fork stamp — keeping the full-parse path");
         return undefined;
     }
     // #9496/#8994 rule 0: an anchored or anchor-lost body against a NON-empty
