@@ -185,7 +185,15 @@ test("egress flow: a fold carries its EXACT flow-space coordinates through the r
         // client set is exactly c0..c3 (rids 1-4) + d15..d29 (rids 21-35): d0..d14
         // (rids 6-20) are gone. This is the rid-space proof the fold retired exactly
         // the d0..d14 interval the kernel attests below.
-        const v3 = live().filter((v) => v.direction === "req" && v.type !== "system");
+        // #9556: the booking also lands the summary carrier row, in the place of
+        // the span it replaces; it is server-issued, so it is not a client row.
+        const isCarrier = (v: { msgid: string }): boolean => v.msgid.startsWith("acp_summary_");
+        const afterFold = live().filter((v) => v.direction === "req" && v.type !== "system");
+        const carriers = afterFold.filter(isCarrier);
+        assert.equal(carriers.length, 1, `the fold books exactly one summary carrier (got ${carriers.map((v) => v.msgid).join(",")})`);
+        assert.ok(carriers[0]?.bytes?.includes("Folded the fifteen long d-messages"), "the carrier row holds the fold's summary");
+        assert.equal(afterFold.findIndex(isCarrier), 4, "the carrier sits between c3 and d15, where the folded span was");
+        const v3 = afterFold.filter((v) => !isCarrier(v));
         assert.deepEqual(
             v3.map((v) => v.rid),
             [1, 2, 3, 4, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35],
