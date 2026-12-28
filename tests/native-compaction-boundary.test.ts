@@ -11,12 +11,14 @@ process.env.NODE_ENV = "test";
 process.env.BILI_PERSIST = "0";
 
 import { defaultConfig } from "acp-kernel";
+import type { BiliMessage } from "acp-kernel/wire";
 import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { listSessions, _resetSessionsForTest, preCompactionArchiveOf, type Session } from "../src/session.ts";
 import { _resetPluginStateForTest } from "../src/plugin.ts";
 import { encodeBoundaryHeader, NATIVE_BOUNDARY_BODY_FIELD, NATIVE_BOUNDARY_HEADER } from "../src/native-boundary.ts";
+import { withoutArchivedCarriers } from "../src/server/core-pipeline.ts";
 
 const WINDOW = 30_000;
 const FOLD_SUMMARY = "MAIN-SUMMARY-SETUP-CONTEXT-FOLDED-BY-COMPRESSION-LONG-ENOUGH-FOR-KERNEL-MIN-LENGTH-CHECK";
@@ -311,6 +313,56 @@ test("native boundary: all four prepare transports archive stale blocks, retain 
     } finally {
         await h.close();
     }
+});
+
+type TextPart = { text?: string };
+
+/** The reply shapes upstreamReply sends, one per protocol. */
+type HarnessReply = {
+    choices?: Array<{ message: { content: string } }>;
+    content?: TextPart[];
+    candidates?: Array<{ content: { parts: TextPart[] } }>;
+    output?: Array<{ content: TextPart[] }>;
+};
+
+function replyText(json: Record<string, unknown>): string {
+    const reply = json as HarnessReply;
+    const parts = reply.content ?? reply.candidates?.[0]?.content.parts ?? reply.output?.[0]?.content ?? [];
+    return reply.choices?.[0]?.message.content ?? parts.map((p) => p.text ?? "").join("");
+}
+
+test("native boundary: an archived summary stays off the wire on every later turn", async () => {
+    const h = await startHarness();
+    try {
+        const protocols: Array<[ProtocolName, string]> = [["openai", "gpt-test"], ["anthropic", "claude-test"], ["google", "gemini-test"], ["responses", "gpt-resp"]];
+        for (const [protocol, model] of protocols) {
+            const conv = `boundary-later-${protocol}`;
+            await seedFold(h, protocol, conv, model);
+            await postCompact(h, { conversationId: conv, compactionEntryId: "cx-later", previousBoundaryId: null, firstKeptEntryId: "e8", method: "manual", tokensBefore: 12000, tokensAfter: 3000, generation: 1 });
+            const history: Msg[] = [{ role: "user", text: "host compaction summary" }, ...seedMessages().slice(8), { role: "user", text: "question 1 after compaction" }];
+            for (let turn = 1; turn <= 3; turn++) {
+                const before = h.requests.length;
+                const reply = await postJson(wireUrl(h, protocol, model), pluginHeaders(conv), makeWireBody(protocol, conv, history));
+                assert.equal(reply.status, 200, `${protocol} turn ${turn}: succeeds`);
+                const body = h.requests.slice(before).at(-1)!.body;
+                assert.ok(!body.includes(FOLD_SUMMARY), `${protocol} turn ${turn}: archived summary stays off the wire`);
+                assert.ok(body.includes(`question ${turn} after compaction`), `${protocol} turn ${turn}: the new question is sent`);
+                assert.ok(body.includes("message 11 "), `${protocol} turn ${turn}: live originals are sent`);
+                history.push({ role: "assistant", text: replyText(reply.json) }, { role: "user", text: `question ${turn + 1} after compaction` });
+            }
+        }
+    } finally {
+        await h.close();
+    }
+});
+
+test("native boundary: dropping an archived summary moves the relay cut with it", () => {
+    const session = { state: { blocks: [{ blockId: "b1", archivedByNativeCompaction: true }, { blockId: "b2" }] } } as unknown as Session;
+    const view = ["r1", "acp_summary_b1", "acp_summary_b2", "r2", "r3"].map((id) => ({ id, role: "user", contentType: "text", text: id }) as BiliMessage);
+    const relay = { reanchored: false, tailDelta: { mode: "continue" as const, tailFrom: 4 } };
+    const kept = withoutArchivedCarriers(session, view, relay);
+    assert.deepEqual(kept.map((m) => m.id), ["r1", "acp_summary_b2", "r2", "r3"], "only the archived summary is dropped");
+    assert.deepEqual(kept.slice(relay.tailDelta.tailFrom).map((m) => m.id), ["r3"], "the cut still starts at the first new row");
 });
 
 test("native boundary: partial overlap archives stale summary and keeps live originals on the wire", async () => {

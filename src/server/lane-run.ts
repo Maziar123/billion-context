@@ -25,7 +25,7 @@ import { buildAnchoredView, maybeSnapshotView, noteAnchoredRender, SnapshotAncho
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { withBreakerRescueSuffix } from "../stream.js";
 import { acceptNativeCompactionBoundary, applyCompactionArchive, coveredRealHistoryIds, markDirty, type Session } from "../session.js";
-import { takeNativeBoundaryFromRequest } from "../native-boundary.js";
+import { NATIVE_BOUNDARY_BODY_FIELD, takeNativeBoundaryFromRequest } from "../native-boundary.js";
 import { getStore } from "../persist.js";
 import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER } from "./envelope.js";
 import { ABSORB_TOOL_NAME, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
@@ -49,7 +49,7 @@ import { CONVERTERS } from "./lane-converters.js";
 import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, establishedSystemFor, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
-import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
+import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, withoutArchivedCarriers, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, egressStoreMissingMessage, EgressInvariantFaultError, EgressStateCorruptError, EgressStoreMissingError } from "../storage/egress-record.js";
 import { readFlowSystem } from "../storage/egress-serve.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
@@ -199,6 +199,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 // cannot reconcile it. Either way the legacy full parse of the
                 // same body serves it (full-parse skip, kept).
                 parsed = JSON.parse(await incrHit.body.fullText()) as Record<string, unknown>;
+                // The re-read body carries the private fields stripped at entry again.
+                delete parsed[MSG_IDS_BODY_FIELD];
+                delete parsed[MSG_SEQS_BODY_FIELD];
+                delete parsed[NATIVE_BOUNDARY_BODY_FIELD];
                 markerCounts = stripRawStage(parsed, inbound);
                 contents = inboundConversation(parsed);
             } else {
@@ -463,8 +467,9 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         if (relayDecision !== undefined && relayDecision.reanchored && preparedEgressHandle !== undefined) {
             relayDecision.commitReanchor?.(preparedEgressHandle);
         }
-        const serveSource = serveFromLedger(recorded, egressSwapApplied, egressArmed);
-        if (egIncremental && serveSource !== null) processedMessages = serveSource;
+        const ledgerCore = serveFromLedger(recorded, egressSwapApplied, egressArmed);
+        const serveSource = ledgerCore === null ? null : withoutArchivedCarriers(session, ledgerCore, relayDecision);
+        processedMessages = egIncremental && serveSource !== null ? serveSource : withoutArchivedCarriers(session, processedMessages);
         // #9382 review M1: the responses delta lane cuts processedMessages at the
         // ledger seedCount, which is only valid when the ledger view was actually
         // served (processedMessages = serveSource = the full seed+tail). If the
@@ -477,7 +482,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // same serveSource gate); this guard only stops the delta lane from making
         // it worse with an empty-input CONTINUE.
         if (incrView !== undefined && serveSource === null && relayDecision !== undefined) relayDecision.tailDelta = undefined;
-        const serveCore = (serveSource ?? egressMessages) as BiliMessage[];
+        const serveCore = serveSource ?? withoutArchivedCarriers(session, egressMessages);
 
         // Tools — outbound-protocol-specific construction.
         if (injectTools) {

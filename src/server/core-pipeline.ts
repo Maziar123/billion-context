@@ -35,7 +35,7 @@ import {
     type AnthropicRequestBody, type OpenAIRequestBody, type GoogleRequestBody, type ResponsesRequestBody,
     type BiliMessage,
 } from "acp-kernel/wire";
-import { viableRanges } from "acp-kernel";
+import { summaryMessageId, viableRanges } from "acp-kernel";
 import type { CompressionCore, Config, CoreMessage, RenderStrategy, ProcessTurnResult, NudgeDecision } from "acp-kernel";
 import { reapOrphansLogged, diagNudge, diagTagSummary, deriveTitle, isAutoInjectedNotification } from "../server.js";
 import { snapshotPendingRetrievals } from "../store.js";
@@ -50,6 +50,7 @@ import { recordNudgeObservation } from "../context-analysis.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { SessionStore } from "../persist.js";
 import { computeNudgeDecision, surfaceOffDetail, type LaneDecisions } from "./lane-decisions.js";
+import type { LaneRelayDecision } from "./lane-runtime.js";
 import type { DecideConfig } from "../nudge-decide.js";
 import type { FoldReconcileResult } from "../fold-reconcile.js";
 
@@ -226,6 +227,20 @@ export function serveFromLedger(
         return rebuilt;
     }
     return null;
+}
+
+/** Fork native-boundary contract: a block archived by a native host compaction
+ *  must never reach the model again, but its summary row stays in the ledger
+ *  and #9556 re-emits every ledger carrier on each turn. Drop the archived
+ *  carriers from a view before it is rendered. The relay cuts count rows of
+ *  the ledger view, so each cut moves back by the rows dropped before it. */
+export function withoutArchivedCarriers(session: Session, view: BiliMessage[], relay?: LaneRelayDecision): BiliMessage[] {
+    const archived = new Set(session.state.blocks.filter((b) => b.archivedByNativeCompaction === true).map((b) => summaryMessageId(b.blockId)));
+    if (archived.size === 0 || !view.some((m) => archived.has(m.id))) return view;
+    for (const cut of [relay?.threads, relay?.tailDelta]) {
+        if (cut?.tailFrom !== undefined) cut.tailFrom -= view.slice(0, cut.tailFrom).filter((m) => archived.has(m.id)).length;
+    }
+    return view.filter((m) => !archived.has(m.id));
 }
 
 // ---------------------------------------------------------------------------
