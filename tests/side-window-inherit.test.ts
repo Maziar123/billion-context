@@ -18,6 +18,9 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 process.env.NODE_ENV = "test";
@@ -25,7 +28,7 @@ process.env.NODE_ENV = "test";
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
-import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { _resetSessionsForTest, listSessions } from "../src/session.ts";
 import { _resetPluginStateForTest, recordPluginRuntimeInfo } from "../src/plugin.ts";
@@ -50,6 +53,7 @@ interface Rig {
     upstreamPort: number;
     proxy: http.Server;
     upstream: http.Server;
+    sessionsDir: string;
 }
 
 async function startRig(modelContextLimit?: string): Promise<Rig> {
@@ -64,7 +68,8 @@ async function startRig(modelContextLimit?: string): Promise<Rig> {
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: true }));
+    const sessionsDir = mkdtempSync(join(tmpdir(), "bili-side-window-"));
+    _setStoreForTest(new SessionStore({ dir: sessionsDir, enabled: true }));
     _resetSessionsForTest();
     _resetPluginStateForTest();
     // models.dev advertises the MAX tier — the same shape that gets capped at
@@ -95,7 +100,7 @@ async function startRig(modelContextLimit?: string): Promise<Rig> {
     } as ProxyOptions);
     await once(proxy, "listening");
     const proxyPort = (proxy.address() as { port: number }).port;
-    return { proxyPort, upstreamPort, proxy, upstream };
+    return { proxyPort, upstreamPort, proxy, upstream, sessionsDir };
 }
 
 function url(rig: Rig): string {
@@ -109,6 +114,8 @@ async function closeRig(rig: Rig): Promise<void> {
     rig.upstream.close();
     rig.upstream.closeIdleConnections?.();
     await once(rig.upstream, "close");
+    _resetStoreForTest();
+    rmSync(rig.sessionsDir, { recursive: true, force: true });
 }
 
 /** Sends one request under `sessionId` and returns the effective window the

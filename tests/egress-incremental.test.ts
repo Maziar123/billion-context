@@ -294,7 +294,7 @@ test("probe: A#F1/B#3 — bodySystemText is the CURRENT body system, not the led
     const rg = probeIncrResend({ gate: baseGate({ protocol: "google" }), bodyText: g, gateOn: true });
     assert.ok(rg !== null);
     assert.equal(rg.hit.bodySystemText, "SYS", "google systemInstruction decoded into bodySystemText");
-    // anthropic + responses keep their live system in their own prepare leg -> "".
+    // anthropic carries its system top-level on the body, decoded off the synth.
     const a = anthropicBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
@@ -302,7 +302,7 @@ test("probe: A#F1/B#3 — bodySystemText is the CURRENT body system, not the led
     ], { system: "SYS" });
     const ra = probeIncrResend({ gate: baseGate({ protocol: "anthropic" }), bodyText: a, gateOn: true });
     assert.ok(ra !== null);
-    assert.equal(ra.hit.bodySystemText, "", "anthropic system is handled by its prepare leg, not bodySystemText");
+    assert.equal(ra.hit.bodySystemText, "SYS", "anthropic top-level system decoded into bodySystemText");
 });
 
 test("probe: all four protocols resolve their conversation array key", () => {
