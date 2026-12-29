@@ -4148,7 +4148,7 @@ async function handleRequest(
                     selfHealRoundDone = true;
                     evaluateSelfHealRound(session, {
                         pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined,
-                        biliToolsDeclared: biliToolsDeclaredOnWire(parsed, protocol),
+                        biliToolsDeclared: biliToolsDeclaredOnWire(parsed, protocol, undefined, incrHit?.preambleToolItems),
                         nudgeActive: prepared.nudgeOutcome === "injected" || prepared.nudgeOutcome === "gated",
                         biliToolUses: countBiliToolUses(prepared.processedMessages),
                         degradeAvailable: opts.compress.injectTool && !knobNoInjectTool(),

@@ -247,6 +247,62 @@ export interface IncrProbeHit {
      *  gate is the real bound, and the old full-parse bootstrap had no cap
      *  either). */
     readonly bootstrap?: boolean;
+    /** #5527 × #9633: the client's `input[].type === "additional_tools"` preamble
+     *  items, decoded out of the deferred body. The synth body deliberately
+     *  carries a NULL conversation array, so this wire declaration channel —
+     *  and with it tool reachability on codex/pi-ai-shaped hosts — would be
+     *  invisible to the lane-decision surface and the nudge/standing prompt
+     *  would never arm (the #5527 regression, on the egress plane). Only these
+     *  small configuration items are decoded in the probe; the conversation
+     *  tail is decoded later by the lane. Empty on every other wire. */
+    readonly preambleToolItems?: readonly Record<string, unknown>[];
+}
+
+/** #5527 × #9633: collect the Responses `additional_tools` preamble items out
+ *  of the deferred body without parsing the conversation.
+ *
+ *  Only the LEADING declaration run is scanned — the same run the discard
+ *  controller keeps in memory (`pinLeadingRun`). That is where the wire says
+ *  the preamble lives: kernel/src/wire/responses.ts:97-101 keeps
+ *  `additional_tools` at input[0] verbatim ("MUST stay at input[0]") and
+ *  responses.ts:650-660 treats it as head-neutral, so a system/developer
+ *  message may precede it but conversation history may not. The scan stops at
+ *  the first element that is neither, so the probe never decodes the
+ *  conversation tail: the cost is the head items, not the body. */
+function collectPreambleToolItems(body: IncrBodySource, spans: readonly RawSpan[], protocol: WireProtocol): Record<string, unknown>[] {
+    if (protocol !== "responses") return [];
+    const out: Record<string, unknown>[] = [];
+    for (const sp of spans) {
+        let text: string;
+        try {
+            text = body.sliceText(sp.start, sp.end);
+        } catch (err) {
+            // The declaration run is pinned by the discard controller, so a
+            // discarded span here already sits outside the head: the run ended.
+            if (err instanceof DiscardedBodyError) break;
+            throw err;
+        }
+        let item: unknown;
+        try {
+            item = JSON.parse(text);
+        } catch {
+            // Scanner-derived element that does not decode = malformed document.
+            // The full-parse path rejects the body outright; the probe refuses
+            // the same way instead of reading it as "no declaration" (#5527 ×
+            // #9633 — a silent skip here is the very bug class this bridge fixes).
+            throw new IncrementalResendError("incremental resend: probe rejected body for protocol responses — the leading declaration run did not decode (malformed document); refusing silent full parse (#9633)");
+        }
+        if (item === null || typeof item !== "object") break;
+        const rec = item as Record<string, unknown>;
+        if (rec["type"] === "additional_tools") {
+            out.push(rec);
+            continue;
+        }
+        const role = rec["role"];
+        if (role === "system" || role === "developer") continue;
+        break;
+    }
+    return out;
 }
 
 /** The synthetic top-level body the probe hands back in place of a full
@@ -276,6 +332,18 @@ function threadsProbeHit(deltaMessages: readonly unknown[], systemText: string, 
         bodySystemText: systemText,
         threads: { deltaMessages, systemText },
     };
+}
+
+/** #9667 (review B1): can the spine's fresh re-parse + authority-seam route
+ *  handle a corrupt-ledger failure on this probe hit? The threads-continue
+ *  shape cannot: its body is "" (legacyIncrBodySource — nothing to re-parse),
+ *  and its typed EgressStateCorruptError may be the #9214 M2 policy reject on
+ *  a READABLE (empty) ledger, which must stay loud (the pre-fix behavior)
+ *  rather than crash the re-parse into an opaque 502. The spine consumes this
+ *  as an opaque fact — the threads vocabulary stays in this module (lane
+ *  spine hygiene: protocol-shaped knowledge lives where the protocol lives). */
+export function incrHitIsSeamReparsable(hit: IncrProbeHit): boolean {
+    return hit.threads === undefined;
 }
 
 /** Coarse gate inputs the caller (handle) resolves; the probe itself stays
@@ -527,10 +595,20 @@ function extractBodySystemText(
         }
         return texts.join("\n\n");
     }
-    // anthropic + responses: the prepare leg keeps the live system
-    // (parsed.system / full-wire instructions), so this returns "" — lane-run
-    // still consumes it (clientSystem = coreOut.systemText), it is just empty
-    // for these two wires; the live head rides via the prepare leg, not the body.
+    if (protocol === "anthropic") {
+        // anthropic carries the system as a top-level field (a string or an array
+        // of text blocks). Extract it HERE so the incremental path serves the
+        // CURRENT body's system — the same source the threads arm already uses
+        // (extractSystem(synth.system), see the probe's threads hit above). The
+        // old "" assumed a "prepare leg" would keep the live head, but lane-run
+        // only consults the prepare leg (inA.toCore) when incrView is undefined;
+        // on every incremental turn (bootstrap / anchored / fork) the client
+        // system was dropped from the booked head. That is the #1876 regression
+        // that surfaced once #9633 retired the full-parse fallback.
+        return extractSystem(synth.system as AnthropicRequestBody["system"]);
+    }
+    // responses: the system rides the full-wire instructions, kept by the prepare
+    // leg; the incremental arm serves "" here (lane-run consumes it as clientSystem).
     return "";
 }
 
@@ -708,6 +786,11 @@ export function probeFromScan(opts: {
         );
     }
 
+    // #5527 × #9633: the synth null-marks the conversation array, so the
+    // Responses preamble declarations are lifted out of the body here and
+    // handed to the lane decision alongside it (see IncrProbeHit.preambleToolItems).
+    const preambleToolItems = collectPreambleToolItems(body, view.messageSpans, gate.protocol);
+
     // Anchor choice (#9051 server mirror): the LAST server-minted
     // `<bili-anchor>` ONLY. The res-tag split fallback is RETIRED: the client
     // (#9051) now truncates only at an anchor and sends the whole conversation
@@ -791,6 +874,7 @@ export function probeFromScan(opts: {
                     protocol: gate.protocol,
                     bodySystemText: bootstrapSystemText(gate.protocol, forkSystemText, synth),
                     bootstrap: true,
+                    preambleToolItems,
                 },
                 synth,
             };
@@ -813,6 +897,7 @@ export function probeFromScan(opts: {
                 protocol: gate.protocol,
                 bodySystemText: forkSystemText,
                 anchorLost: true,
+                preambleToolItems,
                 anchorLostRid: extractResTagRid(body, view.messageSpans[forkIndex]),
             },
             synth,
@@ -891,6 +976,7 @@ export function probeFromScan(opts: {
             imageProbeHit,
             protocol: gate.protocol,
             bodySystemText,
+            preambleToolItems,
         },
         synth,
     };
@@ -1116,6 +1202,11 @@ export function assembleIncrementalView(opts: {
     } catch (err) {
         // #9130 ruling: the full-table-load assertion keeps its identity — no conversion.
         if (err instanceof EgressFullTableLoadError) throw err;
+        // #9667: a CORRUPT ledger is not an assembler failure — it is the
+        // authority seam's signal (#7574). Propagate the typed error so the lane
+        // can route the turn to the seam (latch + loud reject when armed) instead
+        // of a plain assembler 500 the operator cannot see.
+        if (err instanceof EgressStateCorruptError) throw err;
         log("error", "[incr] egress state view failed — hard fail");
         throw new IncrementalResendError(`incremental resend: egress state view failed — ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -1444,6 +1535,11 @@ function assembleBootstrapView(opts: {
     } catch (err) {
         // #9130 ruling: the full-table-load assertion keeps its identity — no conversion.
         if (err instanceof EgressFullTableLoadError) throw err;
+        // #9667: a CORRUPT ledger is not an assembler failure — it is the
+        // authority seam's signal (#7574). Propagate the typed error so the lane
+        // can route the turn to the seam (latch + loud reject when armed) instead
+        // of a plain assembler 500 the operator cannot see.
+        if (err instanceof EgressStateCorruptError) throw err;
         log("error", "[incr] egress state view failed — hard fail");
         throw new IncrementalResendError(`incremental bootstrap: egress state view failed — ${err instanceof Error ? err.message : String(err)}`);
     }

@@ -47,7 +47,7 @@ import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./lane-config.js
 import { resolveLaneDecisions } from "./lane-decisions.js";
 import { CONVERTERS } from "./lane-converters.js";
 import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, establishedSystemFor, type EgressAuthorityOutcome } from "./egress-lane-io.js";
-import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
+import { tryAssembleIncrView, incrHitIsSeamReparsable, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
 import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, withoutArchivedCarriers, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, egressStoreMissingMessage, EgressInvariantFaultError, EgressStateCorruptError, EgressStoreMissingError } from "../storage/egress-record.js";
@@ -132,7 +132,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     // marker header.
     const shouldInject = opts.compress.injectTool && (outA.gateToolInjectOnTitleGen ?? true ? !isTitleGen : true) && a.noToolInject !== true;
     const injectTools = shouldInject && !pluginMode;
-    const laneDecisions = resolveLaneDecisions({ protocol: inbound, pluginMode, pluginAgent: typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] as string : undefined, parsed, shouldInject, pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined });
+    // #5527 × #9633: the eg probe null-marks the conversation array, so the
+    // Responses preamble declarations must ride along separately or the lane
+    // would read "declares no tools" on exactly the plane mode that is on.
+    const laneDecisions = resolveLaneDecisions({ protocol: inbound, pluginMode, pluginAgent: typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] as string : undefined, parsed, shouldInject, pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined, deferredPreambleItems: incrHit?.preambleToolItems });
 
     // The conversation field is inbound metadata — derive inbound conversation, count, tail key.
     const convField = inA.conversationField;
@@ -184,20 +187,56 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // #8966 egress-plane incremental-resend arm (rid-anchored).
         // #9633: the silent full-parse fallback is retired for session bodies —
         // tryAssembleIncrView returns undefined ONLY for an internalFallback lane
-        // (payload NOT the session conversation — #8991) and, since the #1637
-        // follow-up, for a bootstrap hit against a non-empty/unreadable ledger
-        // (the record leg cannot reconcile un-stamped re-sends); every other
-        // session body assembles or the assembler throws loudly.
+        // (payload NOT the session conversation — #8991), since the #1637
+        // follow-up for a bootstrap hit against a non-empty/unreadable ledger
+        // (the record leg cannot reconcile un-stamped re-sends), and for an
+        // anchor-lost hit with no issued anchor and no live fork stamp (#9496);
+        // every other session body assembles or the assembler throws loudly.
+        // #9667 exception: a CORRUPT ledger (EgressStateCorruptError from the
+        // assembler's view re-read) is routed to the pre-kernel authority seam
+        // below — that is the loud #7574 handler (armed: latch + reject; unarmed:
+        // serve, record nothing) — for incremental/bootstrap shapes only; a
+        // threads-continue hit rethrows (review B1: its body is "" and its typed
+        // error may be the #9214 M2 policy reject — see the catch). The ledger
+        // state is never guessed.
         let incrView: IncrAssembledView | undefined;
         if (incrHit !== undefined) {
-            incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log, lastAnchorRid: readLastAnchorRid(sessionId) });
+            try {
+                incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log, lastAnchorRid: readLastAnchorRid(sessionId) });
+            } catch (err) {
+                // #9667: the ledger itself is unreadable — the assembler re-read
+                // threw the typed corrupt error (rule 0: it never guessed). Fall
+                // through to the fresh re-parse below; the authority seam re-reads
+                // the log itself and decides: armed → latch + EgressAuthorityRejectError
+                // (the #7574 operator path, loud 500 egress_flow_unreadable);
+                // unarmed → "turn not recorded", the turn still serves (record-only).
+                // Reparsability exception (review B1): incrHitIsSeamReparsable
+                // answers whether this hit's body can feed the fresh re-parse
+                // below. The threads-continue shape cannot (body "" — nothing
+                // to re-parse) and its typed error may be the #9214 M2 policy
+                // reject on a READABLE (empty) ledger; swallowing it would
+                // crash the re-parse into an opaque 502 and lose the
+                // descriptive message. Rethrow = the pre-fix loud behavior.
+                // Latching corrupt threads hits needs new machinery (tracked
+                // in #9667, not this commit).
+                // title-gen exception: the seam gate below (`!isTitleGen`) skips
+                // side requests — they are never recorded, so on a corrupt ledger
+                // they serve from this re-parsed body instead of base's bare 500;
+                // the corruption still latches on the next authority turn.
+                if (!(err instanceof EgressStateCorruptError) || !incrHitIsSeamReparsable(incrHit)) throw err;
+                incrView = undefined;
+            }
             if (incrView === undefined) {
-                // Two shapes land here: an internalFallback lane (#8991), where
-                // the payload is NOT the session conversation, and a #1637
-                // bootstrap against a non-empty/unreadable ledger, where the
-                // payload IS the session conversation but the incremental arm
-                // cannot reconcile it. Either way the legacy full parse of the
-                // same body serves it (full-parse skip, kept).
+                // Three shapes land here: an internalFallback lane (#8991), where
+                // the payload is NOT the session conversation; a #1637 bootstrap
+                // against a non-empty/unreadable ledger, where the payload IS the
+                // session conversation but the incremental arm cannot reconcile
+                // it; and an anchor-lost hit with no issued anchor and no live
+                // fork stamp (#9496), where the full parse loses nothing. Either
+                // way the legacy full parse of the same body serves it (full-parse
+                // skip, kept). #9667: the corrupt-ledger route lands here too —
+                // the seam decides (title-gen excepted: the seam gate skips it,
+                // see the catch above).
                 parsed = JSON.parse(await incrHit.body.fullText()) as Record<string, unknown>;
                 // The re-read body carries the private fields stripped at entry again.
                 delete parsed[MSG_IDS_BODY_FIELD];

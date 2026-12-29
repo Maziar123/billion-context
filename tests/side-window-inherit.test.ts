@@ -64,7 +64,7 @@ async function startRig(modelContextLimit?: string): Promise<Rig> {
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     _resetPluginStateForTest();
     // models.dev advertises the MAX tier — the same shape that gets capped at
