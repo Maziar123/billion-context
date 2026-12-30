@@ -2,6 +2,10 @@
 // the NEXT plugin-lane forward exactly once — including with CCR off, its default. Before the
 // fix the CCR-off request stamp dropped the carrier and the prepare attached nothing, so the
 // model never read the outcome line.
+//
+// What later turns carry depends on the egress plane. Off: the line is ephemeral and is gone on
+// the following turn. On: the record leg books it in the ledger like any other message, so later
+// turns replay that one row in place — it is history then, not a second delivery.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -29,7 +33,17 @@ function okAnthropic(): string {
     });
 }
 
-test("#3000 e2e: a queued outcome rides the next CCR-off plugin forward once, then never again", async () => {
+/** The text parts of one forwarded request, in wire order. */
+function wireTexts(forward: string): string[] {
+    const { messages } = JSON.parse(forward) as { messages: { content: { text: string }[] }[] };
+    return messages.flatMap((message) => message.content.map((part) => part.text));
+}
+
+/** Queue one outcome after the first turn, then forward three more turns; `copies` counts the
+ *  outcome line in each forwarded request. */
+async function forwardFourTurns(egressPlane: "0" | "1"): Promise<{ forwards: string[]; copies: number[] }> {
+    const planeBefore = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = egressPlane;
     const forwards: string[] = [];
     const upstream = http.createServer((req, res) => {
         let body = "";
@@ -56,7 +70,7 @@ test("#3000 e2e: a queued outcome rides the next CCR-off plugin forward once, th
     } as ProxyOptions);
     await once(proxy, "listening");
     const proxyPort = (proxy.address() as { port: number }).port;
-    const conv = "async-outcome-3000";
+    const conv = `async-outcome-3000-plane-${egressPlane}`;
     const post = async (messages: unknown[]): Promise<void> => {
         const res = await fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/messages`, {
             method: "POST",
@@ -75,12 +89,29 @@ test("#3000 e2e: a queued outcome rides the next CCR-off plugin forward once, th
             injection: { id, role: "user", contentType: "text", text: OUTCOME } });
         const turn2 = [...turn1, { role: "assistant", content: [{ type: "text", text: "working" }] }, { role: "user", content: "continue" }];
         await post(turn2);
-        assert.equal(forwards[1]!.split("receipt-marker-3000").length - 1, 1, "the outcome rides the next forward exactly once");
         assert.equal((session.pendingRetrievals ?? []).length, 0, "a delivered outcome leaves the carrier");
-        await post([...turn2, { role: "assistant", content: [{ type: "text", text: "done" }] }, { role: "user", content: "next" }]);
-        assert.ok(!forwards[2]!.includes("receipt-marker-3000"), "never delivered twice");
+        const turn3 = [...turn2, { role: "assistant", content: [{ type: "text", text: "done" }] }, { role: "user", content: "next" }];
+        await post(turn3);
+        await post([...turn3, { role: "assistant", content: [{ type: "text", text: "sure" }] }, { role: "user", content: "last" }]);
+        return { forwards, copies: forwards.map((forward) => forward.split("receipt-marker-3000").length - 1) };
     } finally {
         proxy.close();
         upstream.close();
+        if (planeBefore === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = planeBefore;
+    }
+}
+
+test("#3000 e2e: egress plane off — a queued outcome rides the next CCR-off plugin forward once, then never again", async () => {
+    const { copies } = await forwardFourTurns("0");
+    assert.deepEqual(copies, [0, 1, 0, 0]);
+});
+
+test("#3000 e2e: egress plane on — a delivered outcome stays one ledger row, replayed in place", async () => {
+    const { forwards, copies } = await forwardFourTurns("1");
+    assert.deepEqual(copies, [0, 1, 1, 1]);
+    const delivered = wireTexts(forwards[1]!);
+    for (const later of forwards.slice(2)) {
+        assert.deepEqual(wireTexts(later).slice(0, delivered.length), delivered, "the turn that delivered the outcome is replayed unchanged");
     }
 });
