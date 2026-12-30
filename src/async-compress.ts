@@ -246,11 +246,7 @@ function commitAsyncJob(job: AsyncJob, ctx: RewriteCtx): number {
         queueReceipt(ctx.session, job.id, `[Async compress ${job.id}: nothing folded.${droppedNote}]`);
         return 0;
     }
-    const restoredBefore = new Set(ctx.session.state.blocks.filter((block) => block.restoredInline).map((block) => block.blockId));
     const applied = applyRanges({ ...job.parsed, ranges: ok }, ctx, { loopTracking: false, protectedMessageIds });
-    for (const block of ctx.session.state.blocks) {
-        if (restoredBefore.has(block.blockId) && !block.restoredInline) block.compressCallId = newExternalCallId();
-    }
     const created = applied.blocksCreated ?? 0;
     const head = applied.text.split("\n", 1)[0];
     ctx.log(`[async-compress] ${job.id} committed ${ok.length}/${total} range(s) after ${Date.now() - job.createdAt}ms;${droppedNote} ${head}`);
