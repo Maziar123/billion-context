@@ -36,7 +36,7 @@ import { log as loggerLog } from "../logger.js";
 import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import { rebuildEgressKstateOverlay, parseKstateConstants, KSTATE_CONSTANTS_KEY } from "./egress-block.ts";
-import { EgressFullTableLoadError } from "./egress-state.ts";
+import { EgressFullTableLoadError, KSTATE_NUDGE_KEY } from "./egress-state.ts";
 import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
 import { dataDirName } from "../paths.js";
@@ -1019,6 +1019,18 @@ export class UnifiedShadow {
                         // continues on the builder-loaded column / defaults.
                         const constants = parseKstateConstants(store.getSessionExt(id, KSTATE_CONSTANTS_KEY));
                         if (Object.keys(constants).length > 0) Object.assign(view.state, constants);
+                        // #9689 phase A: nudge rides its OWN session_ext key
+                        // (kstate:nudge), written EVERY turn (not fold-only) on
+                        // egress_flow's append. getSessionExt already JSON.parses;
+                        // a present non-object is corruption (fail loud, same
+                        // ladder as the constants — the catch below warns).
+                        const nudge = store.getSessionExt(id, KSTATE_NUDGE_KEY);
+                        if (nudge !== undefined && nudge !== null) {
+                            if (typeof nudge !== "object" || Array.isArray(nudge)) {
+                                throw new Error("[storage] corrupt session_ext " + KSTATE_NUDGE_KEY + ": not a JSON object (#9689)");
+                            }
+                            (view.state as unknown as Record<string, unknown>).nudge = nudge;
+                        }
                     } catch (err) {
                         // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
                         if (err instanceof EgressFullTableLoadError) throw err;
@@ -1929,8 +1941,11 @@ export class UnifiedShadow {
      * with CHILD_CONFLICT instead of replaying. Fork publication runs on the
      * sync (UnifiedStore) shadow SessionStore opens; a backend-mode shadow
      * does not publish forks, so the write is a no-op there. */
-    setSessionMetadata(sessionId: string, metadata: Record<string, unknown>): void {
-        this.sync?.setSessionMetadata(sessionId, metadata);
+    setSessionMetadata(sessionId: string, metadata: Record<string, unknown>): boolean {
+        // #9676: false when no sync row exists (backend-mode shadow, or the
+        // !cloned degenerate fork) — the receipt re-drive falls back to the
+        // kernel envelope flush in that case.
+        return this.sync?.setSessionMetadata(sessionId, metadata) ?? false;
     }
 
     setSessionExtAsync(sessionId: string, key: string, value: unknown): Promise<void> {

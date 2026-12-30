@@ -129,7 +129,6 @@ test("#9414 positive control: a fold whose coverage matches the rid flow still e
             foldSrc: foldSrc as never,
             deletedIds: delta.deletedIds,
             inserted: delta.inserted,
-            updated: delta.updated,
             systemText: "sys",
             nowMs: 6_000_000,
             blockLedger: { state: res.state, blockContents: new Map() },
@@ -173,7 +172,6 @@ test("#9414 guard: a fold that births blocks WITHOUT retiring any ledger row is 
                     foldSrc: foldSrc as never,
                     deletedIds: [],
                     inserted: [],
-                    updated: [],
                     systemText: "sys",
                     nowMs: 6_000_000,
                     blockLedger,
@@ -193,7 +191,7 @@ test("#9414 guard: a fold that births blocks WITHOUT retiring any ledger row is 
     }
 });
 
-test("#9414 guard: a refold whose blocks are all already stored stays silent (guard keys on BIRTHED, not merely 'no D')", async () => {
+test("#9414 guard: an empty-delta turn with all blocks already stored stays silent (guard keys on BIRTHED, not merely 'no D')", async () => {
     const sid = "sess-9414-refold";
     const { dir, store, kernel, config, ustore, foldSrc } = await setupRidFlow(sid);
     try {
@@ -222,7 +220,7 @@ test("#9414 guard: a refold whose blocks are all already stored stays silent (gu
         const delta1 = kernel.computeFoldDelta({ messages: foldSrc as never, state: res.state, config, tokenCount: 800, renderTags: "none" });
         recordEgressFoldDelta({
             store: ustore(), sessionId: sid, foldSrc: foldSrc as never,
-            deletedIds: delta1.deletedIds, inserted: delta1.inserted, updated: delta1.updated,
+            deletedIds: delta1.deletedIds, inserted: delta1.inserted,
             systemText: "sys", nowMs: 6_000_000,
             blockLedger: { state: res.state, blockContents: new Map() },
             truncatedRids: egressTruncationRids(res.state as never),
@@ -232,17 +230,17 @@ test("#9414 guard: a refold whose blocks are all already stored stays silent (gu
         // Second fold: the SAME block ledger (every block now already stored →
         // birthed = 0) with an EMPTY delta (no deletedIds/inserted/updated). The
         // guard must stay silent — it keys on BIRTHED blocks, not on "no D". A
-        // refold of previously-stored blocks is a U-op, never a birth, so the
-        // false-positive class the review flagged (out-of-band / refold folding)
+        // rewritten stored block is a U-op, never a birth, so the
+        // false-positive class the review flagged (out-of-band folding)
         // cannot trip it.
         assert.doesNotThrow(() => {
             recordEgressFoldDelta({
                 store: ustore(), sessionId: sid, foldSrc: foldSrc as never,
-                deletedIds: [], inserted: [], updated: [],
+                deletedIds: [], inserted: [],
                 systemText: "sys", nowMs: 7_000_000,
                 blockLedger: { state: res.state, blockContents: new Map() },
             });
-        }, "refold of stored blocks with an empty delta must not trip the #9414 guard");
+        }, "stored blocks with an empty delta must not trip the #9414 guard");
     } finally {
         await store.closeQuietly();
     }
@@ -345,7 +343,6 @@ test("#9414 h_ check end-to-end: a fold whose ledger births an h_-coverage block
                     foldSrc: foldSrc as never,
                     deletedIds: ["r1", "r2"],
                     inserted: [],
-                    updated: [],
                     systemText: "sys",
                     nowMs: 6_000_000,
                     blockLedger,

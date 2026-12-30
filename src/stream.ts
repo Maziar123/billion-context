@@ -827,7 +827,14 @@ function spansOverlap(aStart: string, aEnd: string, bStart: string, bEnd: string
     return aLo <= bHi && bLo <= aHi;
 }
 
-function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Array<{ startRef: string; endRef: string }>): string {
+function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Array<{ startRef: string; endRef: string }>, foldedState?: CompressionState): string {
+    // #9725: for an egress fold the pre-booking commit in applyRanges is gated
+    // off, so ctx.session.state may still be PRE-fold here — callers pass the
+    // state the fold WILL commit. Every fold-mutated read (deadRefs, blocks via
+    // processTurn/uncoveredAudit) must see it, or the tail advice and the audit
+    // would screen against PRE-fold state. Absent -> ctx.session.state (the
+    // non-egress path, where the commit already ran).
+    const state = foldedState ?? ctx.session.state;
     // Same gates as handleAcpStatus: viability floor + the submit gate's raw char
     // count — never advertise a range the kernel would reject (#847).
     const minChars = ctx.config.compress.minCompressRange;
@@ -838,7 +845,7 @@ function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Arr
     if (ctx.lastNudge) {
         // Baseline = this request's prepare-time offer (already viable-filtered
         // by the prepare step), NOT a post-fold recompute (#2404).
-        base = excludeDeadRefRanges(viableRanges(ctx.lastNudge.compressibleRanges).filter(submitGate), ctx.session.state.deadRefs);
+        base = excludeDeadRefRanges(viableRanges(ctx.lastNudge.compressibleRanges).filter(submitGate), state.deadRefs);
         tier = ctx.lastNudge.tier ?? null;
     } else {
         // Lane without a pinned offer → fall back to the live recompute (same
@@ -850,7 +857,7 @@ function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Arr
                 // #5139: same view-class fix as liveCompressionRanges — outbound-only
                 // markers must not endpoint ranges screened against the apply view.
                 messages: withoutTurnSeparators(ctx.messages),
-                state: ctx.session.state,
+                state,
                 config: ctx.config,
                 tokenCount: statusInputBaseline(ctx.session),
                 renderTags: "none",
@@ -870,7 +877,7 @@ function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Arr
         // #1387 (pi #521) fixed. shouldInject=false ⇒ nothing actionable ⇒ fall
         // through to the stop-signal logic below (never list the ranges).
         if (nudge.shouldInject) {
-            base = excludeDeadRefRanges(viableRanges(nudge.compressibleRanges).filter(submitGate), ctx.session.state.deadRefs);
+            base = excludeDeadRefRanges(viableRanges(nudge.compressibleRanges).filter(submitGate), state.deadRefs);
         } else {
             base = [];
         }
@@ -914,7 +921,7 @@ function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Arr
         const audit = uncoveredAudit({
             core: ctx.core,
             messages: ctx.messages,
-            state: ctx.session.state,
+            state,
             config: ctx.config,
             tokenCount: statusInputBaseline(ctx.session),
             applyView: ctx.compressMessages,
@@ -1019,8 +1026,9 @@ const DEGENERATE_FOLD_COVERAGE = 0.8;
  *  The gate now yields only when every requested range's message-ref boundaries
  *  are point-covered by some active block (block-ref boundaries carry no raw id
  *  and can never be tombstoned). That is also exactly the set of shapes the
- *  kernel could ever serve from state alone (#403/#2748 restoredInline refold,
- *  already-compressed warnings): with a truly empty view nothing else anchors,
+ *  kernel could ever serve from state alone (#9726 removed the restoredInline
+ *  refold shape; covered-span no-op receipts remain, already-compressed
+ *  warnings): with a truly empty view nothing else anchors,
  *  so every uncovered-boundary shape can only fail or corrupt.
  *  Null = no refusal, proceed. */
 export function noVisibleContextRefusal(
@@ -1108,10 +1116,10 @@ function formatMiB(bytes: number | undefined): string {
 // (kernel/src/hide-consumed.ts SUMMARY_STUB_CHARS=200 — applied on both the
 // live-range rewrite path and the orphan-compact path); the full-text
 // acp_summary anchor is stripped there in plugin mode (#1316). Asked to
-// summarize again — tier distillation, refold — a model can "recall" only that
+// summarize again — tier distillation, re-summarization — a model can "recall" only that
 // fragment and submit it as if it were the full summary. minSummaryLength (50)
 // accepts it and a large range then folds under the truncated record (worst
-// variant: re-folding the same block silently SHRINKS its canonical summary).
+// variant: re-submitting a covered span silently SHRINKS its canonical summary).
 // The stub set is harvested from the kernel's OWN outbound rewrite of the
 // current messages rather than mirrored from constants: whatever fragments the
 // model can actually see right now are exactly what gets rejected. Exact match
@@ -1237,10 +1245,11 @@ export function supersededRefRejection<T extends { startRef: string; endRef: str
 
 // #5683: out-of-bounds gate helpers. The recommendation set a compress call may
 // cover is judged by COVERAGE over message-ref indices: every index of a
-// submitted range must be either already folded into an active block (refolds
-// update an existing summary in place — those refs never sit in fresh
-// recommendation lists, so excluding them would break summary refinement) or
-// inside a currently-recommended interval.
+// submitted range must be either already folded into an active block (an
+// idempotent resubmit of covered refs reaches the kernel's own no-op receipt —
+// those refs never sit in fresh recommendation lists, so excluding them would
+// turn an idempotent resubmit into a false refusal) or inside a currently-
+// recommended interval.
 
 function mergeIntervals(intervals: Array<[number, number]>): Array<[number, number]> {
     if (intervals.length === 0) return [];
@@ -1276,7 +1285,7 @@ function recommendedIntervals(ctx: RewriteCtx): Array<[number, number]> {
     return mergeIntervals(out);
 }
 
-/** Ref-index runs covered by ACTIVE blocks — the refold carve-out set. */
+/** Ref-index runs covered by ACTIVE blocks — the covered-resubmit carve-out set. */
 function coveredRefRuns(state: CompressionState): Array<[number, number]> {
     const byRaw = state.messageRefs?.byRaw ?? {};
     const nums = new Set<number>();
@@ -1300,7 +1309,7 @@ function coveredRefRuns(state: CompressionState): Array<[number, number]> {
 }
 
 /** Submitted ranges whose LIVE portion escapes the recommendation set. Empty
- *  array = every span stays within bounds (or is a pure refold). Unresolvable
+ *  array = every span stays within bounds (or is fully covered). Unresolvable
  *  refs are skipped — the downstream gates own those receipts. */
 function outOfRecommendedRanges(ranges: ParsedRange[], ctx: RewriteCtx): string[] {
     const exempt = mergeIntervals([...recommendedIntervals(ctx), ...coveredRefRuns(ctx.session.state)]);
@@ -1553,7 +1562,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 (liveCompressionRanges(ctx)?.ranges.length ?? 0) === 0;
             const advice = recommendedEmpty
                 ? " No compressible ranges remain — the context is already at its minimum; continue the task without compressing. Compression happens again only when there is genuinely new content to fold."
-                : " Call acp_status for the current compressible ranges and stay within them: subdividing a listed span into smaller chunks is fine, and re-folding an already-compressed block to update its summary is fine.";
+                : " Call acp_status for the current compressible ranges and stay within them: subdividing a listed span into smaller chunks is fine.";
             return compressResult(`[Compression REFUSED: out-of-bounds compression is disabled on this route (compress.requireRecommendation) — span(s) ${listed} contain content bili does not currently recommend folding.${advice}]`, "refused", 0, "out-of-recommendation");
         }
     }
@@ -1744,11 +1753,28 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             const receipt = `[Compression refused: no net shrink — the summary you supplied is not smaller than the range it replaces (${netDesc}). Nothing was folded: no block was created and the context prefix/cache were left untouched.${revNote} Do not re-issue this same range and summary; supply a much shorter summary for the range, target a larger span so the summary shrinks it, or continue your task without compressing.${repeatGuard !== "" ? " " + repeatGuard : ""}]`;
             return compressResult(receipt, "refused", 0, "gate:no-net-shrink");
         }
-        ctx.session.state = res.state;
+        // #9725: the in-memory commit is GATED on whether the egress fold
+        // booking below will run. When it will, bookEgressCompressFold is the
+        // SOLE committer: it records the fold into the egress op-log FIRST and
+        // only then commits the declaration's state (#9689 record-before-
+        // commit). An ungated commit here would fold memory ahead of the
+        // ledger — a booking fault would leave session.state folded with no
+        // D-run booked, the two-plane divergence #9725 retires (an egress
+        // session's authoritative content is the op-log). Readers between here
+        // and the booking take `res.state` explicitly (postCompressTail,
+        // highestMappedRef, the subagent mirror's live-block set — the state
+        // this line used to commit);
+        // prefixTokensBeforeRef / recordCacheFoldsFromBlocks read
+        // messageRefs/tokenSnapshot, which the kernel pipeline carries through
+        // untouched (fold-invariant by construction).
+        const willBookEgressFold = ctx.session.metadata.egressAuthority === true && r.blocksCreated > 0;
+        if (!willBookEgressFold) ctx.session.state = res.state;
         // #2627 turn-sep coverage scrub now runs inside finalizeFoldState ABOVE
-        // the commit, so the committed state — and the subagent mirroring below —
-        // already sees clean coverage. (Moved by #9635 so the fold booking, which
-        // commits the declaration's state snapshot, does not revert the scrub.)
+        // the commit, so the committed state already sees clean coverage. (Moved
+        // by #9635 so the fold booking, which commits the declaration's state
+        // snapshot, does not revert the scrub.) The subagent mirroring below
+        // sees the same post-fold blocks through res.state directly (its live
+        // set is passed explicitly — #9725), not through the commit.
         // Cache original content for newly-created blocks. Collect against the
         // SAME view the kernel folded against (ctx.compressMessages ??
         // ctx.messages — the fold input above): on an egress session
@@ -2038,7 +2064,9 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // the success line too, not only on total failure.
         // #6855: headline echoes the EFFECTIVE (kernel-clamped) range, not the
         // requested one — the requested number stays in `warn` for correlation.
-        const effectiveDetail = effectiveCompressedDetail(ranges, highestMappedRef(ctx.session.state), r.warnings);
+        // #9725: res.state — the state the (gated-off) commit above would have
+        // installed; for an egress fold ctx.session.state may still be PRE-fold.
+        const effectiveDetail = effectiveCompressedDetail(ranges, highestMappedRef(res.state), r.warnings);
         let msg = `[Compressed ${effectiveDetail} → ${r.blocksCreated} block(s), ~${r.tokensCompressed} tokens saved.${warn}${applyErrorNote(r)}]`;
         // 2026-11-18 (owner): receipts are the only system lines that quote
         // user speech (Last-user anchor / summary content) yet carry NO <acp>
@@ -2067,8 +2095,9 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             logMsg += `\n${dropped}`;
         }
         // #1294 P1: append a fingerprint line per created/updated block —
-        // kernel refolds update an existing block's summary in place (same id),
-        // so "updated" means any pre-existing block whose summary changed.
+        // summary rewrites (the rewriteBlockSummary user action) update an
+        // existing block in place (same id), so "updated" means any
+        // pre-existing block whose summary changed.
         // #1702: opencode sub-agent session ids are captured mechanically at
         // this same fold commit into a metadata sidecar (structured field
         // extraction from the dispatch pairs — summary text never carries the
@@ -2077,7 +2106,13 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             const prev = beforeSummaries.get(b.blockId);
             return prev === undefined || prev !== b.summary;
         });
-        syncSubagentSessions(ctx.session, changedBlocks, ctx.compressMessages ?? ctx.messages);
+        // #9725: the live set is passed explicitly — on an egress session the
+        // in-memory commit is gated until the fold booking below, so
+        // session.state is still PRE-fold here. The mirror must judge
+        // liveness against the post-fold blocks the fold commits (what the
+        // pre-gating commit used to make session.state), or the fresh blocks'
+        // entries are pruned the moment they are written (#1702 ids lost).
+        syncSubagentSessions(ctx.session, changedBlocks, ctx.compressMessages ?? ctx.messages, res.state.blocks);
         // #4313 toggle (PR #5236; default-on follow-up): the [start – end]
         // coverage span rides the same flag as the wire tags — default ON; the
         // opt-out (file `compress.messageTimestamps: false` or env "0") keeps
@@ -2139,11 +2174,16 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // (ctx.lastNudge) minus the submitted spans — a partial fold still shows
         // what was offered but not folded; recovery for rejected refs rides the
         // error note above (#1495/#847), not the range list.
-        const tail = postCompressTail(ctx, r.errors.length === 0, ranges);
+        // #9725: pass the post-fold state explicitly — for an egress fold the
+        // pre-booking commit is gated off, so ctx.session.state may still be
+        // PRE-fold here; res.state is the state the booking will commit.
+        const tail = postCompressTail(ctx, r.errors.length === 0, ranges, res.state);
         msg += tail;
         logMsg += tail;
         ctx.log(`[acp-proxy: ${logMsg}]`);
-        // #9501: book the committed fold into the egress op-log. The per-turn
+        // #9501: book the fold into the egress op-log (#9725: this booking is
+        // the fold's SOLE committer — the pre-booking commit is gated off).
+        // The per-turn
         // record seam never emits D (#9232: "fresh rows → I, bound-and-changed
         // rows → U, unchanged → no op, never D"), so a fold that is never booked
         // leaves its folded rids LIVE in the flow forever — the ledger diverges
@@ -2158,13 +2198,14 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // (#9076).
         //
         // #9501 rule 0: a booking fault must propagate loudly (500), never be
-        // swallowed into an in-band "Compression FAILED" receipt. The fold is
-        // already committed in session.state, so a swallowed fault would (a) tell
-        // the model the fold failed when it committed, (b) leave the ledger with
-        // no D-run — the exact #9501 divergence this fix retires — (c) arm the
-        // compress breaker on a server-side fault, and (d) regress the plugin
-        // lane's former loud 500. Mark (idempotent: recordEgressFoldDelta marks
-        // its own append faults, but the #9414 guard and the flow-replay load
+        // swallowed into an in-band "Compression FAILED" receipt — a swallowed
+        // fault would (a) arm the compress breaker on a server-side fault and
+        // (b) regress the plugin lane's former loud 500. #9725: the fold is no
+        // longer committed before this point (the gated commit above is off for
+        // these calls), so a fault here leaves session.state PRE-fold — memory
+        // and ledger agree on "not folded" and the model's retry starts from a
+        // consistent state. Mark (idempotent: recordEgressFoldDelta marks its
+        // own append faults, but the #9414 guard and the flow-replay load
         // throw BEFORE that catch) and rethrow past the catch-all below.
         //
         // #9501 review (handoff-response.ts CAS interaction — accepted tradeoff):
@@ -2179,7 +2220,10 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // #1875: blocksCreated > 0 with parse-dropped entries or per-range apply
         // errors is a PARTIAL fold — neither clean applied nor refused.
         const foldOutcome = dropped !== "" || r.errors.length > 0 ? "partial" : "applied";
-        if (ctx.session.metadata.egressAuthority === true && r.blocksCreated > 0) {
+        // #9725: the gated commit at the top of the success path uses this
+        // exact condition (willBookEgressFold) — single source of truth; the
+        // two must never disagree, or the fold would be committed by nobody.
+        if (willBookEgressFold) {
             // #9570: the fold's machine-readable outcome rides the block rows —
             // success/failure becomes a payload read (compressResult.code),
             // never a receipt-text match. The stamp lands on the blocks THIS
@@ -2191,8 +2235,12 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 // #9570 review (finding 3): built INSIDE the try so a
                 // record-construction fault is marked an egress recording fault
                 // (loud rethrow below) — never misattributed to the compress
-                // failure path (in-band refused receipt + breaker arming) when
-                // the fold is already committed.
+                // failure path (in-band refused receipt + breaker arming).
+                // #9725: at this point the fold is NOT yet committed (the
+                // booking commits it only after a successful record), so a
+                // loud throw here leaves both planes PRE-fold; a refused
+                // receipt would misattribute a server-side fault to the
+                // compress outcome and arm the breaker on it.
                 const foldRecord = buildCompressResultRecord({
                     code: foldOutcome,
                     blocksCreated: r.blocksCreated,
@@ -2205,6 +2253,12 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                     fold: res.fold,
                     receiptText: msg,
                     compressResult: foldRecord,
+                    // #9725: the post-fold state the gated commit above would
+                    // have installed. The booking's no-flow skip path commits
+                    // it (fold lives in memory, warned UNBOOKED — the
+                    // historical behavior); a booking fault commits NOTHING, so
+                    // session.state stays PRE-fold and the two planes agree.
+                    unbookedState: res.state,
                 });
             } catch (bookErr) {
                 markEgressRecordingFault(bookErr);
@@ -2214,8 +2268,10 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         return compressResult(msg, foldOutcome, r.blocksCreated, undefined, r.tokensCompressed);
     } catch (err) {
         // #9501 rule 0: an egress booking fault rethrows loudly (500) instead of
-        // being converted into an in-band refused receipt + breaker arming (which
-        // would hide a committed-but-unbooked fold). Mirrors the relay's
+        // being converted into an in-band refused receipt + breaker arming
+        // (misattributing a server-side fault to the model's request). #9725:
+        // with the pre-booking commit gated off, the fault leaves session.state
+        // PRE-fold — both planes agree on "not folded". Mirrors the relay's
         // egress-fault rethrow and the plugin handler's outer catch. Booking
         // faults are marked at the call site above; every other fault
         // (applyCompression / gate) keeps the existing compress-failure handling.
