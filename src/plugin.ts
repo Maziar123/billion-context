@@ -3000,7 +3000,18 @@ export async function handlePluginTool(
             const before = currentContextObservation(session);
             const creditBefore = session.stats.compressCreditTokens ?? 0;
             const compressBefore = session.lastCompress;
-            const toolResult = await executeProxyToolAsync(tool, args, toolCtx(asyncCommit), callId, undefined, deps.signal);
+            // #9740: plugin-channel fold — the native compress call+result
+            // pair normally rides the client's resent history and carries
+            // the summary (prune #4311); booking an acp_summary carrier row
+            // as well would record the same summary twice in the flow.
+            // Owner ruling 2026-12-30: only proxy-mode folds book carriers.
+            // #3000: set on this call only, never inside toolCtx — a deferred
+            // async commit lands a real external summary under a synthetic call
+            // id, so its carrier is that summary's only wire record.
+            const toolResult = await executeProxyToolAsync(tool, args, {
+                ...toolCtx(asyncCommit),
+                skipCarrierBooking: true,
+            }, callId, undefined, deps.signal);
             const creditDelta = (session.stats.compressCreditTokens ?? 0) - creditBefore;
             // The string tool protocol has distinct success headers for whole/derived restores.
             const restored = tool === "decompress" && (/^\[Block [^\n]+ content /.test(toolResult.text) || /^\[decompress [^\n]+: restored \d+ item\(s\)/.test(toolResult.text));
