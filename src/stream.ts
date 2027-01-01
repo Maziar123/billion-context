@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, viableRanges, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
+import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, viableRanges, DefaultPlanStrategy, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex, resolveBlockSpan } from "acp-kernel";
 import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
 import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
@@ -30,6 +30,24 @@ import type { EgressPendingTurn } from "./server/egress-pending.js";
  *  can rebuild that view (the plugin tool route) provide it; without it
  *  compress stays synchronous. */
 export type AsyncCommitHost = (commit: (ctx: RewriteCtx) => void) => Promise<void>;
+
+const defaultPlanStrategy = new DefaultPlanStrategy();
+
+/** An async preview and its commit apply the same planner and preserve the queued span. */
+export function planModelFold<Range extends { startRef: string; endRef: string }>(
+    candidates: Range[], messages: CoreMessage[], ctx: RewriteCtx, queuedSpanProtections?: ReadonlySet<string>,
+) {
+    const candidateProtectedRefs = new Set<string>();
+    for (const range of ctx.lastNudge?.protectedRanges ?? []) {
+        for (const ref of range.refs ?? []) candidateProtectedRefs.add(ref);
+    }
+    const plan = defaultPlanStrategy.plan({ candidates, candidateProtectedRefs, messages, state: ctx.session.state, config: ctx.config });
+    // These are a snapshot boundary, not recommender protections eligible for aging exemptions.
+    if (queuedSpanProtections) {
+        for (const ref of queuedSpanProtections) plan.protectedRefs.add(ref);
+    }
+    return plan;
+}
 
 export type RewriteCtx = {
     /** #3000: present only on hosts that can commit an async compress later. */
@@ -646,6 +664,7 @@ export function effectiveCompressedDetail(
     ranges: Array<{ startRef: string; endRef: string }>,
     highest: number,
     warnings: string[],
+    foldedSpans?: Array<{ requestedStartRef: string; requestedEndRef: string; startRef: string; endRef: string }>,
 ): string {
     if (ranges.length === 0) return "";
     const hi = `m${String(highest).padStart(5, "0")}`;
@@ -653,6 +672,35 @@ export function effectiveCompressedDetail(
         .map((rg) => {
             const s = M_REF_NUM_RE.exec(rg.startRef.trim());
             const e = M_REF_NUM_RE.exec(rg.endRef.trim());
+            // #9885: an IN-BOUNDS raw fold whose coverage was shrunk by an
+            // integrity withdrawal / carrier exclusion must headline the
+            // ACTUAL folded span, not the request (#9883's receipt-side
+            // residual). The created blocks carry the requested range
+            // (requestedStartRef/EndRef) and the actual covered frontier
+            // (resolveBlockSpan). Override only when an in-bounds m-ref range
+            // maps to created block(s) whose actual span is a strict shrinkage
+            // of the request. Above-frontier ranges keep the #6855 clamp path
+            // below; bN/block-ref, unmatched, and non-shrunk ranges keep the
+            // requested display (worst case = the pre-fix receipt, never wrong).
+            // NB: only the #6855 clamp warning re-states the requested number;
+            // withdrawal/carrier warnings do not carry it — the withdrawn residue
+            // stays visible via the nudge / acp_status compressible-ranges list.
+            if (foldedSpans && s && e && highest > 0 && Number(e[1]) <= highest) {
+                const matching = foldedSpans.filter(
+                    // trim BOTH sides: a whitespace-drifted ref (" m00005 ") still
+                    // folds (refToIndex trims), and the block keeps the raw string,
+                    // so matching only the receipt side would silently miss (#9885 N1).
+                    (f) => f.requestedStartRef.trim() === rg.startRef.trim() && f.requestedEndRef.trim() === rg.endRef.trim(),
+                );
+                const parsed = matching.map((f) => ({ f, fs: M_REF_NUM_RE.exec(f.startRef), fe: M_REF_NUM_RE.exec(f.endRef) }));
+                if (matching.length > 0 && parsed.every((x) => x.fs && x.fe)) {
+                    const loEntry = parsed.reduce((a, b) => (Number(a.fs![1]) <= Number(b.fs![1]) ? a : b));
+                    const hiEntry = parsed.reduce((a, b) => (Number(a.fe![1]) >= Number(b.fe![1]) ? a : b));
+                    if (Number(loEntry.fs![1]) > Number(s[1]) || Number(hiEntry.fe![1]) < Number(e[1])) {
+                        return `${loEntry.f.startRef}–${hiEntry.f.endRef}`;
+                    }
+                }
+            }
             const clamped =
                 highest > 0 &&
                 !!s && !!e &&
@@ -1656,12 +1704,21 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         const foldReasoningBlank = ctx.session.metadata.reasoningBlank as
             | { enabled?: boolean; threshold?: number; tail?: boolean }
             | undefined;
+        // recommend→plan→execute (model-driven): the model picked the ranges (the
+        // compress tool call above); this path routes them through
+        // DefaultPlanStrategy.plan — the same plan stage the passive path (#9793)
+        // uses — so BOTH paths funnel through one plan owning the #4348 fold
+        // exemptions (aged compress exchanges stripped from the carve's protected
+        // set) AND the #9800 measure-4 guards (no range consumes an active block
+        // or its summary carrier). applyCompression is a PURE EXECUTOR — it makes
+        // no protection decisions of its own.
+        const foldPlan = planModelFold(ranges, foldView, ctx, opts?.protectedMessageIds);
         const res = ctx.core.applyCompression({
-            ranges,
+            ranges: foldPlan.ranges,
             messages: foldView,
             state: ctx.session.state,
             config: ctx.config,
-            ...(opts?.protectedMessageIds ? { protectedMessageIds: opts.protectedMessageIds } : {}),
+            protectedMessageIds: foldPlan.protectedRefs,
             ...(foldSrc !== null && foldSrc.length > 0
                 ? {
                     fold: {
@@ -2079,9 +2136,24 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // the success line too, not only on total failure.
         // #6855: headline echoes the EFFECTIVE (kernel-clamped) range, not the
         // requested one — the requested number stays in `warn` for correlation.
+        // #9885: also hand it the created blocks' ACTUAL covered spans (keyed by
+        // the requested range they were minted from) so an integrity-withdrawal /
+        // carrier-exclusion shrinkage is reported as the real fold, not the request.
         // #9725: res.state — the state the (gated-off) commit above would have
         // installed; for an egress fold ctx.session.state may still be PRE-fold.
-        const effectiveDetail = effectiveCompressedDetail(ranges, highestMappedRef(res.state), r.warnings);
+        const foldedSpans = newFoldBlocks
+            .map((b) => {
+                const span = resolveBlockSpan(b, res.state.messageRefs.byRaw);
+                if (!span) return null;
+                return {
+                    requestedStartRef: b.requestedStartRef ?? b.startRef ?? "",
+                    requestedEndRef: b.requestedEndRef ?? b.endRef ?? "",
+                    startRef: span.startRef,
+                    endRef: span.endRef,
+                };
+            })
+            .filter((f): f is { requestedStartRef: string; requestedEndRef: string; startRef: string; endRef: string } => f !== null);
+        const effectiveDetail = effectiveCompressedDetail(ranges, highestMappedRef(res.state), r.warnings, foldedSpans);
         let msg = `[Compressed ${effectiveDetail} → ${r.blocksCreated} block(s), ~${r.tokensCompressed} tokens saved.${warn}${applyErrorNote(r)}]`;
         // 2026-11-18 (owner): receipts are the only system lines that quote
         // user speech (Last-user anchor / summary content) yet carry NO <acp>
@@ -2273,6 +2345,21 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                     fold: res.fold,
                     receiptText: msg,
                     compressResult: foldRecord,
+                    // persist the fold's EFFECTIVE exclusion plan on the
+                    // birthed blocks — the PLAN's protected set (post-#4348:
+                    // aged compress stripped), NOT the recommender's raw
+                    // candidates. A candidate ref the plan stripped (aged
+                    // compress the fold folded through) must not be stamped as
+                    // excluded. `refs` on each range is the authoritative
+                    // effective set; span/count/tools describe the proposed
+                    // group. The DB-side counterpart of the deletion ranges, so
+                    // the {compress, exclude} plan is reconstructable.
+                    excludedRanges: (ctx.lastNudge?.protectedRanges ?? [])
+                        .map((pr) => ({
+                            ...pr,
+                            refs: (pr.refs ?? []).filter((ref) => foldPlan.protectedRefs.has(ref)),
+                        }))
+                        .filter((pr) => (pr.refs?.length ?? 0) > 0),
                     // #9740: plugin-channel folds book no carriers — the
                     // compress pair riding the client's history carries the
                     // summary (set by the plugin tool handler); proxy-mode

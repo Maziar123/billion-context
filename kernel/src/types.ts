@@ -119,6 +119,15 @@ export interface CompressionBlock {
   compressCallId?: string;
   startRef?: string;
   endRef?: string;
+  /** #9883: the range the compress call REQUESTED (its args), preserved for
+   *  foreign-carrier identity matching (#2970) which keys on the requested
+   *  range. startRef/endRef record the ACTUAL covered frontier (integrity
+   *  withdrawal / auto-split can shrink it below the request); the requested
+   *  span stays here so a host-native carrier quoting its args still resolves
+   *  to this block. Optional: old persisted states lack it and fall back to
+   *  startRef/endRef (which for them still hold the requested range). */
+  requestedStartRef?: string;
+  requestedEndRef?: string;
   /** #9120: the block's coverage as MULTIPLE rid(seq) intervals (issue
    *  #9120: one compression call can cover several disjoint segments — the
    *  protected messages inside a fold range are holes, and a single span
@@ -785,6 +794,11 @@ export interface ProtectedRange {
   count: number;
   tokens: number;
   tools: string[];
+  /** exact ref ids of the protected messages in this group — the
+   *  operational form of the exclude plan. apply's carve consumes these (via
+   *  protectedMessageIds); the startRef..endRef span can bridge messages that
+   *  are NOT protected, so the plan carries precise refs, never the span. */
+  refs?: string[];
   /** Messages-array index of first message (see CompressibleRange.startIndex). */
   startIndex?: number;
   /** Messages-array index of last message. */

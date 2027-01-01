@@ -34,7 +34,6 @@ import {
   collectFoldMediaRefs,
 } from "./media-refs.js";
 import {
-  computeProtectedRefs,
   warnScreenDrop,
   createConsoleWarnSink,
   type WarnSink,
@@ -1105,9 +1104,10 @@ export function compressPure(input: CompressPureInput): CompressPureResult {
   let allocatedRunId: string | null = null;
   const runIdOf = (): string => (allocatedRunId ??= allocateRunId(state));
 
-  const protectedMessageIds =
-    input.protectedMessageIds ??
-    computeProtectedRefs(input.messages, state, input.config, countTokens);
+  // apply is a pure executor — the exclude plan (protected refs) is
+  // produced by the recommendation strategy and handed in via input; it is
+  // never recomputed here. Absent input => empty set (the carve no-ops).
+  const protectedMessageIds = input.protectedMessageIds ?? new Set<string>();
 
   // parseRanges 1/4 — classify every requested range ONCE.
   const { classifications, classificationErrors, consumedRanges } =
@@ -1344,9 +1344,8 @@ export function createCore(ports: Ports = {}): CompressionCore {
       now: Date.now(),
       nextBlockId: view.nextBlockId,
       nextRunId: view.nextRunId,
-      protectedMessageIds:
-        input.protectedMessageIds ??
-        computeProtectedRefs(input.messages, input.state, input.config, countTokens),
+      // pure executor — exclude plan from input, never recomputed.
+      protectedMessageIds: input.protectedMessageIds,
       countTokens,
     });
     // BARRIER out (#9689): write the consumer's product back into the working state.
@@ -2734,13 +2733,25 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     filteredIds.map((id) => input.messages.find((entry) => entry.id === id)),
     consumedBlockIds.map((id) => blockById(input.state, id)),
   );
-  // #8015: an auto-split stripped the kept higher-tier block's ids from the
-  // coverage but the requested refs still span them — persisting them would
-  // claim ownership the block does not have (two active blocks with overlapping
-  // recorded spans, "partially covered" on the real coverage). Record
-  // the covered frontier instead; untouched folds keep the requested refs.
+  // #8015 / #9883: the recorded span must be the block's ACTUAL coverage, not
+  // the requested range. An auto-split strips the kept higher-tier block's ids
+  // (#8015) and an integrity withdrawal / carrier exclusion strips the
+  // leading/trailing residue (#9883) — in both cases the requested refs span
+  // messages the block does not own. Persisting the request made the nudge/receipt
+  // block-map claim coverage that contradicts the compressible-ranges list: the
+  // withdrawn residue stays visible and compressible, yet the block-map said it
+  // was already inside the block, so the model saw a self-contradictory nudge and
+  // re-folded the residue in circles. Record the covered frontier for every RAW
+  // message fold (an untouched fold's frontier equals the requested refs, so it is
+  // unchanged). Block-boundary distillation (bN..bM) keeps its block-ID specs:
+  // resolveBlockSpan derives their m-ref span from effectiveMessageIds. The
+  // requested range is preserved separately (requestedStartRef/requestedEndRef)
+  // for foreign-carrier identity matching (#2970), which keys on the requested range.
+  const isRawMessageRange =
+    refToIndex(input.spec.startRef) !== null &&
+    refToIndex(input.spec.endRef) !== null;
   const coveredRefs =
-    boundaryKeptBlockIds.length > 0
+    boundaryKeptBlockIds.length > 0 || isRawMessageRange
       ? [...effectiveMessageIds]
           .map((id) => refForRaw(input.state.messageRefs, id))
           .filter((ref): ref is string => ref !== null && ref !== BLOCKED_REF)
@@ -2769,6 +2780,8 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     compressCallId: input.spec.compressCallId,
     startRef: ledgerStartRef,
     endRef: ledgerEndRef,
+    requestedStartRef: input.spec.startRef,
+    requestedEndRef: input.spec.endRef,
     ...(coveredRanges && coveredRanges.length > 0
       ? { coveredRanges }
       : {}),
@@ -2777,7 +2790,14 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
 
   for (const consumedId of consumedBlockIds) {
     const consumed = blockById(input.state, consumedId);
-    if (consumed) consumed.active = false;
+    // A fold retires only blocks of a STRICTLY lower tier than its output.
+    // Raw folds (message ranges, outputTier 1) therefore never retire
+    // same-tier blocks: an overlapping re-fold lets the old block stay active
+    // (coverage may coexist) instead of swallowing it — the recommender should
+    // not propose overlapping ranges, this is the executor backstop.
+    // Higher-tier distillations (outputTier = targetTier + 1) still retire the
+    // lower-tier blocks they distill from, so "t2 retires t1" is unchanged.
+    if (consumed && consumed.tier < outputTier) consumed.active = false;
   }
 
   return { tokens: compressedTokens, warnings };

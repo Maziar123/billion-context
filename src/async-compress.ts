@@ -20,7 +20,7 @@ import type { ExternalSummarySettings } from "./external-summary-settings.js";
 import { currentContextObservation, recordContextObservation } from "./cache-ledger.js";
 import { egressOpLogSource } from "./egress-fold-booking.js";
 import { effectiveConfig, markDirty, withSessionLock, type Session } from "./session.js";
-import { applyRanges, recordExternalSummaryFailure, type AsyncCommitHost, type RewriteCtx } from "./stream.js";
+import { applyRanges, planModelFold, recordExternalSummaryFailure, type AsyncCommitHost, type RewriteCtx } from "./stream.js";
 import type { Config, CoreMessage } from "acp-kernel";
 
 /** The part of ConfiguredSummaryPlan a job needs. */
@@ -222,7 +222,8 @@ function commitAsyncJob(job: AsyncJob, ctx: RewriteCtx): number {
         const inside = new Set(survivors.filter((c) => !guarded.has(c.queued)).flatMap((c) => leftOutInside(messages, c.queued.coveredIds)));
         protectedMessageIds = new Set(messages.filter((m) => !summarized.has(m.id) && !inside.has(m.id)).flatMap((m) => state.messageRefs.byRaw[m.id] ?? []));
         const before = new Map(state.blocks.map((block) => [block.blockId, block.summary]));
-        const preview = ctx.core.applyCompression({ messages, state, config: ctx.config, ranges: survivors.map((c) => c.queued.probe), protectedMessageIds });
+        const plan = planModelFold(survivors.map((c) => c.queued.probe), messages, ctx, protectedMessageIds);
+        const preview = ctx.core.applyCompression({ messages, state, config: ctx.config, ranges: plan.ranges, protectedMessageIds: plan.protectedRefs });
         const fits = survivors.filter(({ queued }) => {
             const covered = coveredIdsOf(preview.state.blocks.filter((block) => block.summary === queued.probe.summary && before.get(block.blockId) !== block.summary));
             return covered.size > 0 && [...covered].every((id) => queued.coveredIds.has(id));

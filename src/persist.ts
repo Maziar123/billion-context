@@ -2668,6 +2668,34 @@ export class SessionStore {
         }
     }
 
+    /** #sessions-list-perf: the SQL-paged web list's filter projection — egress-plane
+     *  instances ONLY (legacy-table instances keep the full-rebuild path),
+     *  authoritative baseline only. null → caller falls back. */
+    webListProbes(): import("./storage/store.js").WebListProbeRow[] | null {
+        if (this.webSummaryBaseline() !== "authoritative") return null;
+        const shadow = this.shadow;
+        if (!shadow) return null;
+        if (shadow.hasLegacyTables()) return null;
+        try {
+            return shadow.webListProbes();
+        } catch (e) {
+            loggerLog("warn", "[persist] webListProbes: " + String(e) + " — falling back to the full rebuild");
+            return null;
+        }
+    }
+
+    /** #sessions-list-perf: full rows by id — the paged list's ONE visible-page fetch. */
+    webSummaryRowsByIds(ids: readonly string[]): import("./storage/store.js").WebSummaryRow[] {
+        const shadow = this.shadow;
+        if (!shadow) return [];
+        try {
+            return shadow.webSummaryRows(ids);
+        } catch (e) {
+            loggerLog("warn", "[persist] webSummaryRowsByIds: " + String(e) + " — page rows unavailable");
+            return [];
+        }
+    }
+
     /** #2960 R2.1: durable identity lookup — (namespace, conversation id) →
      *  sessions row key. Null when unavailable or unclaimed. */
     lookupConversation(namespace: string, conversationId: string): string | null {
@@ -3357,7 +3385,7 @@ export class SessionStore {
      *  and its landing stamp. */
     ingestRowsNow(session: Session): void {
         if (!this.shadow) return; // no unified index (persistence disabled or sidecar closed) — nothing to back
-        if (this.egressProjectionFrozen(session)) return; // #7474 P2: op log is the authority
+        if (this.egressProjectionFrozen(session)) return; // #7474 P2: egress-plane session — the tables are the record
         try {
             const stamp = this.liveStorageStamp;
             const record = this.buildRecordForSave(session, stamp);
@@ -3481,7 +3509,7 @@ export class SessionStore {
                     // abandoned, jsonWriter=off accepts index-only persistence).
                     if (this.egressProjectionFrozen(session)) {
                         // #7474 P2 (ruling 7439): the build above did NOT land
-                        // in the unified store (op-log authority) — do not
+                        // in the unified store (egress-plane record) — do not
                         // stamp it as durable: the durableRevision gate is what
                         // authorizes the droppable-field discharge to
                         // reconstruct thinned fields FROM that store, and for
